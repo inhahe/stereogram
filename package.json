@@ -1,0 +1,24 @@
+{
+  "name": "animated-stereogram",
+  "version": "1.0.0",
+  "description": "Temporally coherent animated single-image stereogram",
+  "private": true,
+  "type": "module",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "start": "python server.py",
+    "test": "node tests/engine.test.mjs && node tests/pattern.test.mjs && node tests/depth.test.mjs",
+    "test:engine": "node tests/engine.test.mjs",
+    "test:pattern": "node tests/pattern.test.mjs",
+    "test:depth": "node tests/depth.test.mjs",
+    "test:browser": "node tests/browser.test.mjs",
+    "bench": "node tests/bench.mjs",
+    "sweep": "node tests/sweep.mjs",
+    "monocular": "node tests/monocular.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.62.1"
+  }
+}

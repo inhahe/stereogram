@@ -1,0 +1,11 @@
+# proxied/remote asset cache — regenerated on demand
+.cache/
+
+# test screenshots, except the one the README embeds
+.shots/*
+!.shots/00-default.png
+
+node_modules/
+server.log
+__pycache__/
+*.pyc

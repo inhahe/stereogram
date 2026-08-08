@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Animated Stereogram</title>
+<!-- Inline so there is no /favicon.ico request to 404 on. The motif is the
+     viewing hint itself: two guide dots fusing into a phantom third. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0d10'/%3E%3Ccircle cx='8' cy='16' r='3.4' fill='%23e8eaed'/%3E%3Ccircle cx='16' cy='16' r='3.4' fill='%236ea8ff'/%3E%3Ccircle cx='24' cy='16' r='3.4' fill='%23e8eaed'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="css/styles.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.180.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.180.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+
+<div id="stage">
+  <div id="guides"><span class="guide"></span><span class="guide"></span></div>
+  <canvas id="view"></canvas>
+  <div id="overlay">
+    <canvas id="depthPreview" width="192" height="108" title="the height map driving the stereogram"></canvas>
+    <canvas id="churnPlot" width="192" height="54" title="pixels changed per frame"></canvas>
+  </div>
+  <div id="hint">wall-eyed / parallel viewing &mdash; relax your eyes past the screen until the two dots above merge into three</div>
+</div>
+
+<button id="toggle" title="show / hide controls (h)">&#9776;</button>
+
+<aside id="panel">
+  <h1>Animated stereogram</h1>
+  <p class="blurb">
+    A single-image stereogram that is regenerated every frame from a moving
+    height map &mdash; but only ever changes the pixels the new geometry
+    actually forces it to change.
+  </p>
+
+  <section>
+    <h2>Height map <span class="tag">animated</span></h2>
+    <label class="row"><span>source</span>
+      <select id="depthSource"></select>
+    </label>
+    <div id="depthControls" class="controls"></div>
+    <div class="status" id="depthStatus"></div>
+  </section>
+
+  <section>
+    <h2>Wallpaper <span class="tag">pattern</span></h2>
+    <label class="row"><span>source</span>
+      <select id="patternSource"></select>
+    </label>
+    <label class="row" id="tileRow"><span>tile</span>
+      <select id="tileSelect"></select>
+    </label>
+    <label class="row"><span>dot mix</span>
+      <input type="range" id="pNoise" min="0" max="1" step="0.01" value="0.35"><output></output>
+    </label>
+    <label class="row"><span>contrast</span>
+      <input type="range" id="pContrast" min="0" max="1" step="0.01" value="1"><output></output>
+    </label>
+    <label class="row"><span>backing</span>
+      <input type="color" id="pBg" value="#101010">
+      <button id="pInvert" class="mini">invert</button>
+    </label>
+    <div class="status" id="patternStatus"></div>
+    <canvas id="tilePreview" width="120" height="120" class="tile-preview"></canvas>
+  </section>
+
+  <section>
+    <h2>Coherence <span class="tag">the point</span></h2>
+    <label class="row check"><input type="checkbox" id="coherent" checked>
+      <span>temporally coherent</span></label>
+    <p class="note" id="coherentNote"></p>
+    <label class="row"><span>heal rate</span>
+      <input type="range" id="heal" min="0" max="0.35" step="0.005" value="0.1"><output></output>
+    </label>
+    <p class="note">Copying texels between pixels bleeds entropy out of the
+      pattern until it collapses into stripes. Healing re-phases classes that
+      were being rewritten anyway &mdash; so a <em>still image still costs
+      zero</em>, whatever this is set to.</p>
+    <button id="reseed" class="wide">re-seed wallpaper</button>
+  </section>
+
+  <section>
+    <h2>Stereogram</h2>
+    <label class="row"><span>tile width</span>
+      <input type="range" id="tileWidth" min="48" max="220" step="1" value="120"><output></output>
+    </label>
+    <label class="row"><span>depth of field</span>
+      <input type="range" id="mu" min="0.1" max="0.6" step="0.01" value="0.333"><output></output>
+    </label>
+    <label class="row"><span>depth range</span>
+      <input type="range" id="depthScale" min="0.1" max="1" step="0.01" value="0.85"><output></output>
+    </label>
+    <label class="row check"><input type="checkbox" id="hiddenSurface" checked>
+      <span>hidden-surface removal</span></label>
+    <label class="row check"><input type="checkbox" id="invert">
+      <span>invert depth (cross-eyed)</span></label>
+    <label class="row"><span>resolution</span>
+      <input type="range" id="resolution" min="0.4" max="1.4" step="0.05" value="1"><output></output>
+    </label>
+  </section>
+
+  <section>
+    <h2>Live numbers</h2>
+    <table class="stats">
+      <tr><th>frame rate</th><td id="sFps">&mdash;</td></tr>
+      <tr><th>stereogram cost</th><td id="sMs">&mdash;</td></tr>
+      <tr><th>texels rewritten</th><td id="sTex">&mdash;</td></tr>
+      <tr><th>visible pixel change</th><td id="sPix">&mdash;</td></tr>
+      <tr><th>pixels under constraint</th><td id="sLinked">&mdash;</td></tr>
+      <tr><th>wallpaper entropy</th><td id="sEnt">&mdash;</td></tr>
+      <tr><th>tile coverage</th><td id="sCov">&mdash;</td></tr>
+    </table>
+    <p class="note">Freeze the scene and the coherent renderer settles to
+      <em>0.0&#8239;% changed</em>. The classic algorithm sits near 99&#8239;%
+      forever.</p>
+  </section>
+
+  <section>
+    <h2>Where this comes from</h2>
+    <ul class="credits" id="credits"></ul>
+  </section>
+
+  <p class="keys">space pause &middot; c coherence &middot; d depth view &middot; h panel &middot; r re-seed</p>
+</aside>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

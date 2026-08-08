@@ -1,0 +1,115 @@
+# Animated stereogram
+
+A single-image stereogram regenerated every frame from a moving height map —
+that only ever changes the pixels the new geometry actually forces it to change.
+
+Freeze the scene and it settles to **0.00 % of pixels changed per frame**. The
+classic algorithm sits near 100 % forever.
+
+![the fox model, as a stereogram in the knitted-netting tile](.shots/00-default.png)
+
+## Run it
+
+```
+python server.py          # serves http://127.0.0.1:8777/ and opens a browser
+```
+
+Python 3.10+, stdlib only. The server is also a CORS proxy — see below.
+
+It opens on the Khronos **Fox** — a real skinned run cycle, pulled off GitHub —
+rendered into the **knitted-netting** tile from transparenttextures.com. Both
+come off the net; if either is unreachable it drops to the local procedural
+source and locally generated dots, and says so in the status line.
+
+Then relax your eyes past the screen (wall-eyed / parallel viewing) until the two
+guide dots above the image merge into three. The image is in focus when they do.
+
+**Keys** — `space` pause · `c` toggle coherence · `d` depth view · `h` panel ·
+`r` re-seed wallpaper.
+
+The single most interesting thing to do: pause with `space`, watch the churn
+readout fall to `0.00 %`, then press `c`. Same still image, same depth map — the
+classic algorithm immediately starts rewriting ~100 % of the pixels every frame.
+
+## Tests
+
+```
+npm test                      # engine, wallpaper and height-field properties; headless, no network
+python tests/test_server.py   # proxy allow-list, cache policy, size cap; offline
+npm run bench                 # throughput and cost breakdown
+npm run sweep                 # heal-rate vs. churn/fidelity table
+npm run test:browser          # end-to-end; needs `python server.py` running, and network
+```
+
+`npm run test:browser` needs Playwright and a full Chromium build
+(`npx playwright install chromium`) — the headless shell has no WebGL, which the
+glTF depth source requires.
+
+## What's actually happening
+
+Depth in a stereogram is encoded as horizontal repetition: the depth at a point
+forces two pixels a computed distance apart to be the same colour. Those
+constraints partition each scanline into equivalence classes, and *what colour
+each class gets is entirely free*.
+
+The classic algorithm re-randomises every class every frame, so an animated
+version boils violently even where nothing moved. This one instead keeps a
+persistent texel buffer and gives each class the **mode** of its members'
+previous values — provably the fewest rewrites any valid stereogram of that frame
+could need.
+
+That much is optimal but not sufficient: copying texels around is a voter model,
+so the wallpaper slowly coalesces into stripes and stops carrying depth. Two
+cheap mechanisms push back — a free rarity tie-break, and healing that only
+touches classes already being rewritten (which is what keeps a still image at
+exactly zero cost).
+
+Full write-up, including the optimality argument and the performance work, in
+[design.md](design.md). Limitations in [known-issues.md](known-issues.md).
+
+## Where the material comes from
+
+The brief called for both height maps *and* patterns to come off the net.
+
+| | source | licence / terms |
+|---|---|---|
+| **Wallpaper tiles** | [transparenttextures.com](https://www.transparenttextures.com/) — 397 seamless tiles, index scraped hourly | free for commercial use, per the site |
+| **Animated models** | [Khronos glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) — Fox, CesiumMan, BrainStem, RiggedFigure and friends, with real skeletal animation | per-model, mostly CC0 / CC-BY |
+| **Terrain** | [AWS Open Data — `elevation-tiles-prod`](https://registry.opendata.aws/terrain-tiles/), Terrarium-encoded | public domain / open data |
+| **three.js** | 0.180.0 via jsDelivr, pinned in the importmap | MIT |
+
+There is also a local procedural source (ripples, dunes, blobs, tunnel, lattice,
+and a single gliding sphere) which needs no network and is the clearest
+demonstration of the coherence property: only the pixels near the moving ball
+change at all.
+
+### Why there's a proxy
+
+AWS S3 and transparenttextures.com send no `Access-Control-Allow-Origin`, so
+drawing their images to a canvas taints it and `getImageData` throws — and
+reading pixels back is the whole point. Everything remote therefore goes through
+`/api/proxy?url=…`, which enforces a host allow-list, caps a response at
+32 MB, and caches to `.cache/` — permanently for assets, hourly for the scraped
+tile index.
+
+## Layout
+
+```
+server.py          static files + CORS proxy + live source indices
+index.html
+css/styles.css
+js/sirds.js        the engine — no DOM, no imports, runs under Node
+js/renderer.js     runs the engine in a worker, or inline if it can't
+js/engine-worker.js
+js/pattern.js      wallpaper strips
+js/main.js         wiring, layout, controls, render loop
+js/depth/*.js      procedural / terrain / glTF height-map sources
+tests/*.mjs
+```
+
+The engine runs in a Web Worker painting into an `OffscreenCanvas`, so the frame
+costs `max(depth, engine)` rather than their sum — the main thread computes the
+next height map while the worker is still drawing the current one. Height maps
+are handed over by transfer through a two-buffer pool, never copied. If workers
+or `OffscreenCanvas` are unavailable it falls back to running inline, with the
+same API. Numbers in [design.md §4](design.md).
