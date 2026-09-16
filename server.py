@@ -47,6 +47,20 @@ ALLOWED_HOSTS = (
     "transparenttextures.com",
 )
 
+# The only paths the app itself loads: "/", index.html, and everything under
+# css/ and js/.  Nothing else in this directory belongs to the app -- the source
+# of both servers, the docs, the test suite, .cache/, and a .venv/ if you made
+# one are all sitting right here, and serving the project directory wholesale
+# hands every one of them out.
+#
+# That is tolerable while the default bind is 127.0.0.1, and it stops being
+# tolerable the moment anyone puts this behind nginx or passes --host 0.0.0.0,
+# which is exactly what deploy/nginx.conf is for.  Same principle as
+# ALLOWED_HOSTS above: say what is public, rather than trying to think of
+# everything that is not.
+STATIC_DIRS = ("css", "js")
+STATIC_FILES = ("index.html",)
+
 USER_AGENT = "animated-stereogram/1.0 (+local demo)"
 NET_TIMEOUT = 20
 
@@ -68,6 +82,23 @@ _mem_cache: dict[str, tuple[float, bytes, str]] = {}  # key -> (expiry, body, ct
 def host_allowed(host: str) -> bool:
     host = (host or "").lower().split(":")[0]
     return any(host == h or host.endswith("." + h) for h in ALLOWED_HOSTS)
+
+
+def path_allowed(url_path: str) -> bool:
+    """Is this URL path part of the app?
+
+    Takes an *already percent-decoded* path, exactly once.  Decoding again in
+    here would be a bug rather than belt-and-braces: it would let "%252e%252e"
+    survive the caller's decode as "%2e%2e" and arrive as "..".
+    """
+    parts = [p for p in url_path.split("/") if p not in ("", ".")]
+    if not parts:
+        return True  # "/" -> index.html
+    if ".." in parts:
+        return False
+    if parts[0] in STATIC_DIRS:
+        return True
+    return len(parts) == 1 and parts[0] in STATIC_FILES
 
 
 def cache_path(url: str) -> str:
@@ -321,6 +352,9 @@ class Handler(SimpleHTTPRequestHandler):
         if route == "/api/models":
             body, ctype = memoized("models", INDEX_TTL, build_model_index)
             return self._send_bytes(200, body, ctype)
+
+        if not path_allowed(urllib.parse.unquote(route)):
+            return self._error(404, "not found")
 
         return super().do_GET()
 

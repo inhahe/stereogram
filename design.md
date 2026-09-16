@@ -98,6 +98,8 @@ after pausing measures luck, not correctness.
 
 ```
 server.py            static files + CORS proxy + live source indices
+asgi.py              the same API as an ASGI app, for uvicorn; imports server.py
+deploy/nginx.conf    nginx site: static from disk, /api/ reverse-proxied
 index.html           single page; importmap pins three.js 0.180.0
 css/styles.css       dark theme; #view uses image-rendering: pixelated
 js/
@@ -115,7 +117,7 @@ tests/
   engine.test.mjs    13 engine properties, headless
   pattern.test.mjs   5 wallpaper legibility properties, headless
   depth.test.mjs     28 height-field properties (continuity, scale, motion)
-  test_server.py     21 proxy allow-list / cache / size-cap tests, offline
+  test_server.py     29 proxy / static allow-list / cache / size-cap tests, offline
   browser.test.mjs   30 end-to-end checks (Playwright + real Chromium)
   bench.mjs          throughput + cost breakdown
   sweep.mjs          heal-rate sweep
@@ -177,6 +179,43 @@ from, matched as `host == h or host.endswith("." + h)`. The dot is what rejects
 rejects `https://raw.githubusercontent.com@example.com/x.png`. Note
 `s3.amazonaws.com` and *not* a bare `amazonaws.com`, which would additionally
 admit every AWS service endpoint.
+
+### What is served, and what is merely present
+
+`STATIC_DIRS`/`STATIC_FILES` in `server.py` are the second allow-list: `/`,
+`index.html`, `css/**`, `js/**`, and nothing else. The project directory is also
+the document root, and it holds both servers' source, the docs, the test suite,
+`.cache/` and any `.venv` — serving it wholesale hands all of that out. Both
+front ends share the one policy (`asgi.py` imports `path_allowed`), and
+`deploy/nginx.conf` restates it as prefix locations plus `location / { return
+404; }`, because nginx serves those files itself and never consults Python.
+
+The percent-decode happens exactly once, in the caller; `path_allowed` must not
+decode again, or `%252e%252e` would survive the first pass as `%2e%2e` and reach
+the filesystem as `..`. In `asgi.py` there are then two independent fences: the
+allow-list says which paths are the app's, and a `realpath` prefix check says the
+resolved file is genuinely inside `ROOT`. The first is policy, the second is
+containment against symlinks.
+
+### Running under another server
+
+`server.py` keeps its logic in module-level functions, with only the `Handler`
+class tied to `http.server`. `asgi.py` therefore imports `fetch`, `host_allowed`,
+`path_allowed`, `build_pattern_index` and `build_model_index` rather than
+restating them, and adds routing plus static serving on top.
+
+The one thing that is *not* a translation: `ThreadingHTTPServer` gave every
+request a thread, so a 20-second `NET_TIMEOUT` inside `fetch()` blocked one
+client. ASGI runs on a single event loop, where the same call blocks every
+connection — including the frames the page is trying to render. Every entry into
+`server.py` from `asgi.py` goes through `asyncio.to_thread` for that reason.
+Measured with eight terrain fetches in flight, an unrelated static request still
+returns in 0.02 s.
+
+nginx can serve the static half and reverse-proxy `/api/`, but it cannot replace
+`/api/`: the proxy is an allow-list plus a size cap plus a disk cache keyed by
+the *target* URL, and `/api/patterns` scrapes HTML. `proxy_pass` to a
+client-supplied URL needs a resolver and relays anywhere.
 
 ### Cache policy
 

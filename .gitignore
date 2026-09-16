@@ -9,3 +9,6 @@ node_modules/
 server.log
 __pycache__/
 *.pyc
+
+# uvicorn and anything else you install to run the ASGI front end
+.venv/

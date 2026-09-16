@@ -31,11 +31,46 @@ The single most interesting thing to do: pause with `space`, watch the churn
 readout fall to `0.00 %`, then press `c`. Same still image, same depth map — the
 classic algorithm immediately starts rewriting ~100 % of the pixels every frame.
 
+### Running it under uvicorn or nginx
+
+`asgi.py` is an ASGI front end over the same logic — it imports `server.py`
+rather than reimplementing it, so there is one copy of each rule:
+
+```
+python -m venv .venv && .venv/bin/pip install uvicorn
+.venv/bin/uvicorn asgi:app --port 8000        # app + API; uvicorn is the only dependency
+```
+
+For nginx in front — static files from disk, `/api/` reverse-proxied — copy
+`deploy/nginx.conf` into `/etc/nginx/sites-available/`, set its `root`, and tell
+the API that nginx owns the static files:
+
+```
+STEREO_STATIC=0 .venv/bin/uvicorn asgi:app --port 8000
+```
+
+nginx **cannot** replace the API. `/api/proxy` checks a host allow-list, caps the
+body, and keeps a disk cache keyed by the target URL; `/api/patterns` scrapes
+HTML with a regex. A `proxy_pass` to a client-supplied URL would need a resolver
+and would relay anywhere, which is the thing the allow-list exists to prevent.
+
+Both servers serve only `/`, `css/` and `js/` — the project directory also holds
+their own source, the docs, the tests and any `.venv`, and none of that is the
+app. That barely mattered while the bind was loopback; it matters as soon as
+nginx is in front.
+
+Under WSL: `python3 -m venv` on a `/mnt/...` path took 45 s here against ~3 s on
+a native Linux path, `sendfile` on drvfs can serve a stale file after an edit (so
+`deploy/nginx.conf` turns it off), and an nginx `root` containing spaces has to
+be quoted or nginx reports "invalid number of arguments". WSL forwards
+`localhost`, so a server bound inside WSL is reachable from a Windows browser at
+the same address.
+
 ## Tests
 
 ```
 npm test                      # engine, wallpaper and height-field properties; headless, no network
-python tests/test_server.py   # proxy allow-list, cache policy, size cap; offline
+python tests/test_server.py   # proxy allow-list, static allow-list, cache policy, size cap; offline
 npm run bench                 # throughput and cost breakdown
 npm run sweep                 # heal-rate vs. churn/fidelity table
 npm run test:browser          # end-to-end; needs `python server.py` running, and network
@@ -96,6 +131,8 @@ tile index.
 
 ```
 server.py          static files + CORS proxy + live source indices
+asgi.py            the same, as an ASGI app (uvicorn); imports server.py
+deploy/nginx.conf  nginx site: static from disk, /api/ to uvicorn
 index.html
 css/styles.css
 js/sirds.js        the engine — no DOM, no imports, runs under Node
@@ -113,3 +150,9 @@ next height map while the worker is still drawing the current one. Height maps
 are handed over by transfer through a two-buffer pool, never copied. If workers
 or `OffscreenCanvas` are unavailable it falls back to running inline, with the
 same API. Numbers in [design.md §4](design.md).
+
+
+## License
+
+MIT - see [LICENSE](LICENSE). Free to use, modify and redistribute; provided
+as-is, with no warranty.

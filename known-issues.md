@@ -1,7 +1,7 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-21 server tests, 30 end-to-end checks — all passing.** Nothing below is a known
+29 server tests, 30 end-to-end checks — all passing.** Nothing below is a known
 failure; these are limitations and debts.
 
 ---
@@ -64,6 +64,38 @@ a giveaway, and it is inherent to the brief ("only change as much as
 necessary"), not a defect. Recorded because it is the cost of the central
 design choice and anyone comparing this to the vision-science literature should
 know it is there.
+
+### The ASGI path duplicates routing, and the static server is thin
+`asgi.py`.
+
+The business logic is imported from `server.py`, so there is one allow-list, one
+cache and one scraper. The *routing* is written twice, though — a chain of `if
+path ==` in each file — and a fourth endpoint would have to be added in both.
+Small enough to leave; the moment it is not, `server.py`'s handler should
+delegate to a shared table.
+
+`asgi.py`'s static half is deliberately minimal: no range requests, no
+`If-Modified-Since`, no directory listings. `SimpleHTTPRequestHandler` does
+support conditional GETs, so `uvicorn asgi:app` re-sends `main.js` on every
+reload where `python server.py` would answer 304. Irrelevant for a few KB over
+loopback, and the answer for anything else is nginx, which does all of it
+properly.
+
+Two more things the ASGI path does not do that `server.py` does: no
+`--no-browser`/browser-opening, and no per-request logging beyond uvicorn's own
+access log.
+
+### A proxied URL is fetched once per concurrent request, not once
+`fetch()` in `server.py`, on both front ends.
+
+The disk cache is checked at the start of a fetch and written at the end, with
+no in-flight registry between them, so N simultaneous requests for the same
+uncached URL all go to the network and all write the same file. The write is
+atomic (`os.replace`), so the result is correct — just wasteful. The terrain
+source requests a batch of tiles at once, which is exactly the shape that
+triggers it. Proper fix is a per-URL `asyncio.Lock`/`threading.Lock` keyed by
+`cache_path(url)`, dropped once the entry lands. Pre-dates the ASGI work and is
+unchanged by it.
 
 ### Fixed 16:9 output
 `layout()` in `js/main.js` hard-codes the aspect ratio. Portrait or ultrawide
@@ -150,6 +182,21 @@ test blocks transparenttextures.com to prove it.
 
 ## Resolved (kept for the record — each was a real bug)
 
+- **The server handed out the whole project directory.** `SimpleHTTPRequestHandler`
+  serves its `directory=` argument, which here is the repository root — so
+  `/server.py`, `/design.md`, `/tests/test_server.py`, `/package.json` and a
+  `/.venv/pyvenv.cfg` were all live URLs alongside `index.html`. Loopback-only
+  binding kept it academic, and writing `deploy/nginx.conf` is what made it stop
+  being academic: the entire point of that file is to put the app on a port that
+  is not loopback. Fixed with `STATIC_DIRS`/`STATIC_FILES` — an allow-list of
+  `/`, `index.html`, `css/**`, `js/**`, which is exactly what `index.html`
+  loads — shared by `server.py` and `asgi.py` and restated in the nginx config
+  as prefix locations plus `location / { return 404; }`. Found by curling the
+  paths rather than by reading the code, which is also how the nginx half turned
+  up a second bug: a `location ~ \.mjs$` written for the MIME type outranks
+  every prefix location, so it silently re-exposed `tests/*.mjs` through an
+  allow-list that still looked correct. Anchored to `^/js/`. Nine new tests in
+  `tests/test_server.py`.
 - **Every scene was vertically exaggerated 11–17×, because nothing had ever
   worked out what one unit of height is worth.** The scenes were written to
   "use the depth range", which is the natural thing to do when a height field

@@ -279,6 +279,60 @@ class ProxyEndpoint(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn(b"Animated stereogram", body)
 
+    def test_the_app_itself_is_served(self):
+        for path in ("/", "/index.html", "/css/styles.css",
+                     "/js/main.js", "/js/depth/procedural.js"):
+            code, _ = self.get(path)
+            self.assertEqual(code, 200, path)
+
+    def test_the_rest_of_the_project_directory_is_not(self):
+        # The server's own source, the docs, the test suite and the caches all
+        # live beside index.html.  Serving the directory wholesale hands them
+        # out, which only looks harmless while the bind is loopback -- and
+        # deploy/nginx.conf exists precisely to stop it being loopback.
+        for path in ("/server.py", "/asgi.py", "/design.md", "/known-issues.md",
+                     "/package.json", "/tests/test_server.py",
+                     "/tests/depth.test.mjs", "/.gitignore"):
+            code, _ = self.get(path)
+            self.assertEqual(code, 404, path)
+
+    def test_traversal_out_of_the_allowed_directories_is_refused(self):
+        for path in ("/js/../server.py", "/css/../../../../etc/passwd",
+                     "/js/%2e%2e/server.py", "/%2e%2e%2fserver.py"):
+            code, _ = self.get(path)
+            self.assertNotEqual(code, 200, path)
+
+    def test_a_path_is_decoded_exactly_once(self):
+        # If anything decoded twice, "%252e%252e" would survive the first pass
+        # as "%2e%2e" and arrive at the filesystem as "..".
+        code, _ = self.get("/%252e%252e%252fserver.py")
+        self.assertNotEqual(code, 200)
+
+
+class StaticAllowList(unittest.TestCase):
+    """path_allowed() on its own, including inputs a client cannot easily send."""
+
+    def test_the_app_is_allowed(self):
+        for path in ("/", "", "/index.html", "/css/styles.css", "/js/main.js",
+                     "/js/depth/gltf.js", "/js/./main.js"):
+            self.assertTrue(server.path_allowed(path), path)
+
+    def test_everything_else_is_not(self):
+        for path in ("/server.py", "/asgi.py", "/README.md", "/tests/bench.mjs",
+                     "/.cache/abc", "/.venv/pyvenv.cfg", "/.git/config",
+                     "/deploy/nginx.conf", "/node_modules/x/package.json"):
+            self.assertFalse(server.path_allowed(path), path)
+
+    def test_dotdot_is_refused_wherever_it_appears(self):
+        for path in ("/..", "/../server.py", "/js/../server.py",
+                     "/css/../../etc/passwd", "/js/a/../../server.py"):
+            self.assertFalse(server.path_allowed(path), path)
+
+    def test_a_directory_name_is_not_a_prefix_match(self):
+        # "jsx/" and "cssish/" must not ride in on "js" and "css".
+        for path in ("/jsx/a.js", "/css2/a.css", "/js.bak/a.js"):
+            self.assertFalse(server.path_allowed(path), path)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
