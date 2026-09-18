@@ -1,8 +1,8 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-29 server tests, 30 end-to-end checks — all passing.** Nothing below is a known
-failure; these are limitations and debts.
+29 server tests, 30 end-to-end checks, 27 post-install checks — all passing.**
+Nothing below is a known failure; these are limitations and debts.
 
 ---
 
@@ -96,6 +96,29 @@ source requests a batch of tiles at once, which is exactly the shape that
 triggers it. Proper fix is a per-URL `asyncio.Lock`/`threading.Lock` keyed by
 `cache_path(url)`, dropped once the entry lands. Pre-dates the ASGI work and is
 unchanged by it.
+
+### Only `install.sh`'s happy path has been exercised
+`deploy/install.sh`.
+
+The script has now been run for real, on a box already serving three unrelated
+sites: the unit came up (`NRestarts=0`), the site installed, nginx reloaded
+without disturbing anything else, and `deploy/verify.sh` passes 27/27 against
+the result. So the main path is not theoretical.
+
+Its *failure* paths still are. None of these has ever executed:
+
+- the rollback when `nginx -t` rejects the site (restore the old
+  `sites-available` file, or remove the pair, and reload nothing);
+- the two port-collision refusals;
+- the `www-data`-cannot-read-the-project check, which is the one most likely to
+  be wrong, since it turns on `sudo -u` semantics and on which user nginx
+  actually parses out of `nginx.conf`;
+- venv creation — the install found one already there;
+- `--uninstall`.
+
+Exercise them on a scratch box: a deliberately broken `nginx.conf` for the
+rollback, `nc -l` on 8000 for the collision, `chmod o-x` on a parent directory
+for the readability probe.
 
 ### Fixed 16:9 output
 `layout()` in `js/main.js` hard-codes the aspect ratio. Portrait or ultrawide

@@ -12,3 +12,8 @@ __pycache__/
 
 # uvicorn and anything else you install to run the ASGI front end
 .venv/
+
+# Local-only: not in the copy_to_github.bat allowlist, so never published.
+copy_to_github.bat
+go.bat
+todo.txt

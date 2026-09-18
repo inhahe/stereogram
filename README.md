@@ -41,9 +41,8 @@ python -m venv .venv && .venv/bin/pip install uvicorn
 .venv/bin/uvicorn asgi:app --port 8000        # app + API; uvicorn is the only dependency
 ```
 
-For nginx in front — static files from disk, `/api/` reverse-proxied — copy
-`deploy/nginx.conf` into `/etc/nginx/sites-available/`, set its `root`, and tell
-the API that nginx owns the static files:
+For nginx in front — static files from disk, `/api/` reverse-proxied — tell the
+API that nginx owns the static files and point a site at the project:
 
 ```
 STEREO_STATIC=0 .venv/bin/uvicorn asgi:app --port 8000
@@ -61,10 +60,51 @@ nginx is in front.
 
 Under WSL: `python3 -m venv` on a `/mnt/...` path took 45 s here against ~3 s on
 a native Linux path, `sendfile` on drvfs can serve a stale file after an edit (so
-`deploy/nginx.conf` turns it off), and an nginx `root` containing spaces has to
-be quoted or nginx reports "invalid number of arguments". WSL forwards
+`deploy/nginx.conf` turns it off), and a project path containing spaces — which
+a Windows drive almost always has — has to be quoted in the nginx `root` and in
+the unit's `ExecStart=` and `RequiresMountsFor=`, or nginx reports "invalid
+number of arguments" and systemd silently runs the wrong command. WSL forwards
 `localhost`, so a server bound inside WSL is reachable from a Windows browser at
 the same address.
+
+### Installing it as a service
+
+None of the above survives a reboot on its own — `deploy/install.sh` is what
+makes it start by itself:
+
+```
+sudo bash deploy/install.sh              # then open http://127.0.0.1:8080/
+sudo bash deploy/install.sh --uninstall
+```
+
+It creates the venv if there isn't one, fills the placeholders in
+`deploy/stereogram.service` and `deploy/nginx.conf` with the real project path,
+user and ports, enables the systemd unit, and installs the nginx site. Ports are
+`PORT=8080` (nginx) and `API_PORT=8000` (uvicorn, loopback only); both can be
+overridden in the environment. It refuses rather than fighting for a port that
+is already taken, and it checks that nginx's own user can actually read the
+project — a `root` under a 0750 home directory is otherwise a wall of 403s with
+nothing in the error log to explain them.
+
+Nothing is reloaded until `nginx -t` passes, and a config it rejects is rolled
+back: a broken file left in `sites-enabled` would break the *next* reload of
+every other site on the box, whenever that happens and whoever it happens to.
+
+The site listens on **127.0.0.1 only**. It's a demo with no authentication and
+its `root` is the project directory, so putting it on the LAN is a deliberate
+edit to the `listen` lines, not the default.
+
+Afterwards, `bash deploy/verify.sh` checks the result over HTTP — that the app
+is served, that `server.py`, the docs, the tests and the `.venv` are *not*, that
+traversal is refused, and that the proxy still enforces its host allow-list
+through nginx. Read-only, so it is safe against a live install.
+
+Under WSL, systemd only runs if you have asked for it: `[boot] systemd=true` in
+`/etc/wsl.conf`, then `wsl --shutdown` from Windows. The installer checks and
+says so rather than failing obscurely.
+
+By hand instead: both files are templates with `@PROJECT@`, `@PORT@` and
+`@API_PORT@` placeholders, and each carries the `sed` line for it at the top.
 
 ## Tests
 
@@ -133,6 +173,9 @@ tile index.
 server.py          static files + CORS proxy + live source indices
 asgi.py            the same, as an ASGI app (uvicorn); imports server.py
 deploy/nginx.conf  nginx site: static from disk, /api/ to uvicorn
+deploy/stereogram.service   systemd unit for the uvicorn half
+deploy/install.sh  fills both templates in and installs them
+deploy/verify.sh   smoke-tests a running install over HTTP
 index.html
 css/styles.css
 js/sirds.js        the engine — no DOM, no imports, runs under Node

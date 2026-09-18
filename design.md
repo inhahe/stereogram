@@ -99,7 +99,11 @@ after pausing measures luck, not correctness.
 ```
 server.py            static files + CORS proxy + live source indices
 asgi.py              the same API as an ASGI app, for uvicorn; imports server.py
-deploy/nginx.conf    nginx site: static from disk, /api/ reverse-proxied
+deploy/
+  nginx.conf         nginx site: static from disk, /api/ reverse-proxied
+  stereogram.service systemd unit for the uvicorn half
+  install.sh         fills both templates in and installs them, validating first
+  verify.sh          27 HTTP checks against a running install (read-only)
 index.html           single page; importmap pins three.js 0.180.0
 css/styles.css       dark theme; #view uses image-rendering: pixelated
 js/
@@ -216,6 +220,45 @@ nginx can serve the static half and reverse-proxy `/api/`, but it cannot replace
 `/api/`: the proxy is an allow-list plus a size cap plus a disk cache keyed by
 the *target* URL, and `/api/patterns` scrapes HTML. `proxy_pass` to a
 client-supplied URL needs a resolver and relays anywhere.
+
+### Surviving a reboot
+
+`deploy/nginx.conf` and `deploy/stereogram.service` are templates with
+`@PROJECT@`, `@USER@`, `@GROUP@`, `@PORT@` and `@API_PORT@` in them, and
+`deploy/install.sh` is the only thing that fills them in — there is no
+hand-edited copy to drift. It derives the project directory from its own
+location, so the same script works from a checkout anywhere.
+
+Three decisions in it are worth stating, because each is a failure that has a
+misleading symptom:
+
+- **Validate before reloading.** The site is written, symlinked, and then run
+  through `nginx -t`; on failure the previous file is restored (or the pair
+  removed) and nothing is reloaded. A broken file in `sites-enabled` does not
+  fail *now* — it fails the next `systemctl reload nginx`, for every unrelated
+  site on the box, at a time nobody will connect to this install.
+- **Quote the project path everywhere systemd splits on whitespace.** A project
+  on a Windows drive lives under `/mnt/d/visual studio projects/…`. `ExecStart=`
+  is a command line and `RequiresMountsFor=` is a list, so both are quoted;
+  `WorkingDirectory=` takes the whole rest of the line and must *not* be.
+  Unquoted, `systemd-analyze verify` reports `RequiresMountsFor= path is not
+  absolute, ignoring: studio` — which is at least visible; the `ExecStart=`
+  version just runs the wrong argv.
+- **Check nginx's own user can read the project.** nginx serves the files as
+  `www-data`, and a checkout under a 0750 home directory produces 403s with
+  nothing in the error log. The installer tests it up front and says so.
+
+`deploy/verify.sh` is the counterpart: it asks the *running* install the
+questions the config is supposed to answer. Reading a config is not evidence —
+an early version of `nginx.conf` had a bare `location ~ \.mjs$`, which outranks
+every prefix location including `location / { return 404; }`, so the allow-list
+looked correct while quietly serving `tests/depth.test.mjs` to anyone who asked.
+Curling it found that; reading it had not.
+
+`RequiresMountsFor=` also exists for the 9p case: a `/mnt` project is not
+necessarily mounted when `multi-user.target` is reached, and without it the unit
+starts, fails to find `asgi.py`, and `Restart=` converts that into a crash loop
+that outlives the mount appearing.
 
 ### Cache policy
 

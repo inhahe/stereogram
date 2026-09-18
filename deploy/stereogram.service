@@ -1,0 +1,52 @@
+# systemd unit for the stereogram API (uvicorn).  deploy/install.sh writes a
+# copy of this with @PLACEHOLDERS@ filled in; edit that copy, not this template.
+#
+#   sudo systemctl enable --now stereogram
+#   systemctl status stereogram
+#   journalctl -u stereogram -f
+#
+# The @PROJECT@ paths below are quoted wherever systemd would otherwise split
+# the value on whitespace -- ExecStart= takes a command line and
+# RequiresMountsFor= takes a list, and a project on a Windows drive is very
+# likely to sit under a path with spaces in it.  WorkingDirectory= takes a
+# single path (the whole rest of the line), so it must *not* be quoted.
+
+[Unit]
+Description=Animated stereogram API (uvicorn)
+After=network-online.target
+Wants=network-online.target
+
+# If the project lives on a Windows drive, that 9p mount is not necessarily up
+# when multi-user.target is reached.  Without this the service starts, fails to
+# find asgi.py, and Restart= turns it into a crash loop that outlives the mount
+# appearing.  Harmless on a native path.
+RequiresMountsFor="@PROJECT@"
+
+[Service]
+Type=exec
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@PROJECT@
+
+# nginx serves the app's files; this process answers /api/ only.  Drop this
+# line if you are running uvicorn without nginx in front.
+Environment=STEREO_STATIC=0
+
+ExecStart="@PROJECT@/.venv/bin/uvicorn" asgi:app --host 127.0.0.1 --port @API_PORT@
+
+Restart=on-failure
+RestartSec=2s
+
+# Modest hardening.  ProtectSystem=full leaves /mnt and /home writable, which
+# matters because the app's disk cache (.cache/) lives inside the project --
+# ProtectSystem=strict would need a ReadWritePaths= for it and breaks quietly
+# if the project ever moves.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target
