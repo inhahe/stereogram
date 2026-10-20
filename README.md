@@ -101,20 +101,27 @@ sudo PUBLIC_NAME=example.com bash deploy/install.sh   # then https://example.com
 ```
 
 listens on every interface with TLS, using the Let's Encrypt certificate for
-that name, which must already be on the box (the installer checks). A plain
+that name, which must already be on the box (the installer checks; if certbot
+files it under another name, give that as `CERT_NAME`). A plain
 `http://` request on the port is redirected to `https://` — which matters,
 because that is what a browser tries first for an address typed without a
 scheme. Opening the port in any firewall or router in front of the box is up to
-you. Switching between local and public moves the port between addresses,
-which nginx can only do on a restart, not a reload; the installer notices and
-says so rather than reporting success while nginx keeps the old sockets.
+you.
+
+The mode is remembered: run the installer again without `PUBLIC_NAME` and it
+stays public; `--local` takes it back to loopback. Switching either way moves
+the port between addresses, which nginx can do only on a restart, not a
+reload — and a restart drops every site's connections for a moment — so a
+switch also needs `--restart`; without it the installer refuses before
+changing anything. And every reload is checked to have taken: if nginx keeps
+running its old config, the previous site file is put back to match.
 
 Afterwards, `bash deploy/verify.sh` checks the result over HTTP — that the app
 is served, that `server.py`, the docs, the tests and the `.venv` are *not*, that
 traversal is refused, and that the proxy still enforces its host allow-list
-through nginx. Read-only, so it is safe against a live install. For a public
-install, `PUBLIC_NAME=example.com bash deploy/verify.sh` asks the same questions
-of this box's nginx over `https://` under the real name — so the certificate is
+through nginx. Read-only, so it is safe against a live install. A public
+install it recognises from the installed site, and asks the same questions of
+this box's nginx over `https://` under the real name — so the certificate is
 checked too — plus whether plain `http://` redirects.
 
 Under WSL, systemd only runs if you have asked for it: `[boot] systemd=true` in

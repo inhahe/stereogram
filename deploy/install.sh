@@ -10,23 +10,32 @@
 #
 # Public rather than loopback-only:  sudo PUBLIC_NAME=example.com deploy/install.sh
 # listens on every interface with TLS, using the Let's Encrypt certificate that
-# must already be in /etc/letsencrypt/live/<name>/ (see deploy/nginx.conf).
+# must already be on the box, in /etc/letsencrypt/live/$CERT_NAME/ (CERT_NAME:
+# certbot's name for it, which is PUBLIC_NAME unless you say otherwise).
 # Opening the port in any firewall or router in front of the box is up to you.
+# The mode is remembered: run again without PUBLIC_NAME and it stays public;
+# --local takes it back to loopback.
 #
 # It is idempotent -- running it again just rewrites both files and reloads.
+# Switching between local and public moves nginx's port between addresses,
+# which a reload cannot do, so that needs --restart as well: a restart drops
+# every site's connections for a moment, and this never does that unasked.
 #
 # The one rule this script exists to enforce: *never* leave a file in
-# sites-enabled that nginx cannot parse.  A broken site there is not merely
-# this app failing; it fails the next `systemctl reload nginx` for every other
-# site on the box, whenever that happens, possibly weeks later and to someone
-# who has no idea this was ever installed.  So the site is validated with
-# `nginx -t` before any reload, and rolled back if it does not pass.
+# sites-enabled that nginx cannot parse, or that nginx is not running.  A
+# broken site there is not merely this app failing; it fails the next
+# `systemctl reload nginx` for every other site on the box, whenever that
+# happens, possibly weeks later and to someone who has no idea this was ever
+# installed.  So the site is validated with `nginx -t` before any reload, the
+# reload is checked to have taken, and the previous file is put back if either
+# fails.
 
 set -euo pipefail
 
-PORT="${PORT:-8080}"          # nginx, the address you actually open
-API_PORT="${API_PORT:-8000}"  # uvicorn, loopback only, behind nginx
-PUBLIC_NAME="${PUBLIC_NAME:-}"  # empty: nginx on loopback only
+PORT="${PORT:-8080}"              # nginx, the address you actually open
+API_PORT="${API_PORT:-8000}"      # uvicorn, loopback only, behind nginx
+PUBLIC_NAME="${PUBLIC_NAME:-}"    # set: public, under this name
+CERT_NAME="${CERT_NAME:-}"        # certbot's name for its certificate; default PUBLIC_NAME
 UNIT=stereogram
 SITE=stereogram
 
@@ -43,29 +52,19 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run me with sudo -- I write to /etc"
 
-# `sed 's|@X@|...|'` is how the templates get filled in, so a path containing
-# the delimiter would corrupt them silently.  Vanishingly unlikely; still.
-case "$PROJECT" in *'|'*) die "project path contains '|', which I use as a sed delimiter: $PROJECT";; esac
-
-if [ -n "$PUBLIC_NAME" ]; then
-    case "$PUBLIC_NAME" in
-        # Letters, digits, hyphens and dots; no empty label, and no label
-        # that starts or ends with a hyphen.
-        *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)
-            die "PUBLIC_NAME is not a host name: $PUBLIC_NAME";;
+UNINSTALL="" LOCAL="" RESTART=""
+for arg in "$@"; do
+    case "$arg" in
+        --uninstall) UNINSTALL=1;;
+        --local)     LOCAL=1;;
+        --restart)   RESTART=1;;
+        *) die "unknown argument: $arg (I take --uninstall, --local and --restart)";;
     esac
-    # nginx -t would catch a missing certificate too, but only after the site
-    # is written, and its message names a file rather than the cause.
-    for f in fullchain.pem privkey.pem; do
-        [ -r "/etc/letsencrypt/live/$PUBLIC_NAME/$f" ] ||
-            die "no /etc/letsencrypt/live/$PUBLIC_NAME/$f: PUBLIC_NAME needs that name's
-certificate on this box already (certbot certonly ... -d $PUBLIC_NAME)"
-    done
-fi
+done
 
 # --------------------------------------------------------------- uninstall --
 
-if [ "${1:-}" = "--uninstall" ]; then
+if [ -n "$UNINSTALL" ]; then
     step "removing the systemd unit"
     systemctl disable --now "$UNIT" 2>/dev/null || true
     rm -f "$UNIT_FILE"
@@ -82,7 +81,90 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 
-[ "${1:-}" = "" ] || die "unknown argument: $1 (I take --uninstall, or nothing)"
+# -------------------------------------------------------------------- mode --
+
+# (awk 'NR == 1' rather than head: head exits early, and under pipefail the
+# writer's SIGPIPE would fail the whole command.)
+site_listen() {  # <site file> -> "local <port>" or "all <port>": its first listen
+    sed -n 's/^[[:space:]]*listen[[:space:]]\{1,\}\([^;]*\);.*/\1/p' "$1" |
+        awk 'NR == 1 { a = $1
+                       if (a ~ /^(127\.0\.0\.1|\[::1\]):/) { sub(/^.*:/, "", a); print "local", a }
+                       else { sub(/^.*:/, "", a); print "all", a } }'
+}
+
+site_public() {  # <site file> -> "<server name> <cert name>" if it is a public install
+    grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$1" || return 0
+    local name cert
+    name="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$1" | awk 'NR == 1')"
+    cert="$(sed -n 's|^[[:space:]]*ssl_certificate[[:space:]]\{1,\}/etc/letsencrypt/live/\([^/]*\)/fullchain\.pem;.*|\1|p' "$1" | awk 'NR == 1')"
+    if [ -n "$name" ] && [ -n "$cert" ]; then printf '%s %s\n' "$name" "$cert"; fi
+}
+
+OLD_LISTEN="" OLD_PUBLIC=""
+if [ -f "$SITE_FILE" ]; then
+    OLD_LISTEN="$(site_listen "$SITE_FILE")"
+    OLD_PUBLIC="$(site_public "$SITE_FILE")"
+fi
+
+[ -z "$LOCAL" ] || [ -z "$PUBLIC_NAME" ] || die "--local and PUBLIC_NAME=$PUBLIC_NAME contradict each other"
+if [ -z "$LOCAL" ] && [ -z "$PUBLIC_NAME" ] && [ -n "$OLD_PUBLIC" ]; then
+    read -r PUBLIC_NAME old_cert <<<"$OLD_PUBLIC"
+    CERT_NAME="${CERT_NAME:-$old_cert}"
+    say "keeping the installed public mode: PUBLIC_NAME=$PUBLIC_NAME (--local to go back to loopback)"
+fi
+[ -n "$PUBLIC_NAME" ] || CERT_NAME=""
+CERT_NAME="${CERT_NAME:-$PUBLIC_NAME}"
+
+if [ -n "$PUBLIC_NAME" ]; then
+    for v in PUBLIC_NAME CERT_NAME; do
+        case "${!v}" in
+            # Letters, digits, hyphens and dots; no empty label, and no label
+            # that starts or ends with a hyphen.
+            *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)
+                die "$v is not a host name: ${!v}";;
+        esac
+    done
+    # nginx -t would catch a missing certificate too, but only after the site
+    # is written, and its message names a file rather than the cause.
+    for f in fullchain.pem privkey.pem; do
+        [ -r "/etc/letsencrypt/live/$CERT_NAME/$f" ] ||
+            die "no /etc/letsencrypt/live/$CERT_NAME/$f.  A public install needs that
+certificate on this box already: certbot certonly --nginx -d $PUBLIC_NAME, or
+CERT_NAME=<certbot's name for one that covers $PUBLIC_NAME> (certbot certificates)"
+    done
+    # A renewed certificate reaches nginx only on a reload.  certbot's nginx
+    # installer does one, and so does a hook; without either, nginx goes on
+    # serving the old certificate until it expires.
+    renewal="/etc/letsencrypt/renewal/$CERT_NAME.conf"
+    if [ -r "$renewal" ] &&
+       ! grep -Eq '^[[:space:]]*(installer[[:space:]]*=[[:space:]]*nginx|(renew|deploy|post)_hook[[:space:]]*=)' "$renewal" &&
+       [ -z "$(ls -A /etc/letsencrypt/renewal-hooks/deploy /etc/letsencrypt/renewal-hooks/post 2>/dev/null)" ]; then
+        say "WARNING: nothing reloads nginx when certbot renews $CERT_NAME, so it would go on"
+        say "serving the old certificate until that expired.  To add a reload:"
+        say "  certbot reconfigure --cert-name $CERT_NAME --deploy-hook 'systemctl reload nginx'"
+    fi
+    SITE_MODE=(-e '/# local-only$/d' -e 's|^\([[:space:]]*\)#public |\1|')
+    NEW_CLASS=all
+    APP_URL="https://$PUBLIC_NAME:$PORT/"
+else
+    SITE_MODE=(-e '/^[[:space:]]*#public /d')
+    NEW_CLASS=local
+    APP_URL="http://127.0.0.1:$PORT/"
+fi
+
+# Decided before anything is written or stopped: a switch that would need a
+# restart either has --restart, or changes nothing at all.
+NEEDS_RESTART=""
+if [ -n "$OLD_LISTEN" ]; then
+    read -r old_class old_port <<<"$OLD_LISTEN"
+    if [ "$old_class" != "$NEW_CLASS" ] && [ "$old_port" = "$PORT" ]; then
+        [ -n "$RESTART" ] || die "the installed site listens on port $PORT on $old_class addresses,
+and this would make it $NEW_CLASS.  nginx cannot move a port between loopback and
+every interface on a reload, only on a restart, which drops every site's
+connections for a moment.  Run me again with --restart to do that."
+        NEEDS_RESTART=1
+    fi
+fi
 
 # ---------------------------------------------------------------- preflight --
 
@@ -171,18 +253,20 @@ fi
 
 # --------------------------------------------------------------- the units --
 
-fill() {  # fill placeholders: fill <template>
-    # Local or public: deploy/nginx.conf marks the lines of each.
-    local mode=(-e '/^[[:space:]]*#public /d')
-    [ -z "$PUBLIC_NAME" ] ||
-        mode=(-e '/# local-only$/d' -e 's|^\([[:space:]]*\)#public |\1|')
-    sed "${mode[@]}" \
-        -e "s|@PROJECT@|$PROJECT|g" \
-        -e "s|@USER@|$RUN_USER|g" \
-        -e "s|@GROUP@|$RUN_GROUP|g" \
+# A value as sed replacement text: `\`, `&` and the `|` delimiter escaped, so a
+# project path holding any of them comes through as itself.
+esc() { printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+
+fill() {  # fill <template> [sed arguments...]: the template, placeholders filled in
+    local template="$1"; shift
+    sed "$@" \
+        -e "s|@PROJECT@|$(esc "$PROJECT")|g" \
+        -e "s|@USER@|$(esc "$RUN_USER")|g" \
+        -e "s|@GROUP@|$(esc "$RUN_GROUP")|g" \
         -e "s|@PORT@|$PORT|g" \
         -e "s|@API_PORT@|$API_PORT|g" \
-        -e "s|@PUBLIC_NAME@|$PUBLIC_NAME|g" "$1"
+        -e "s|@PUBLIC_NAME@|$PUBLIC_NAME|g" \
+        -e "s|@CERT_NAME@|$CERT_NAME|g" "$template"
 }
 
 step "installing $UNIT_FILE"
@@ -208,21 +292,15 @@ say "$UNIT is running on 127.0.0.1:$API_PORT"
 
 step "installing $SITE_FILE"
 
-# Keep whatever was there, so a config that fails validation can be put back
-# rather than leaving nginx holding a file we know to be broken.
+# Keep whatever was there, so a site nginx rejects, or does not take, can be
+# put back rather than left for the next reload to trip over.
 BACKUP=""
 if [ -f "$SITE_FILE" ]; then
     BACKUP="$(mktemp)"
     cp -p "$SITE_FILE" "$BACKUP"
 fi
 
-fill "$HERE/nginx.conf" > "$SITE_FILE"
-chmod 644 "$SITE_FILE"
-ln -sfn "$SITE_FILE" "$SITE_LINK"
-
-if ! nginx -t; then
-    say ""
-    say "nginx rejected the site (output above).  Rolling back."
+restore_site() {  # put the previous site back, or remove ours if there was none
     if [ -n "$BACKUP" ]; then
         cp -p "$BACKUP" "$SITE_FILE"
         rm -f "$BACKUP"
@@ -231,40 +309,70 @@ if ! nginx -t; then
     fi
     nginx -t >/dev/null 2>&1 ||
         say "WARNING: nginx -t still fails after the rollback; something else is broken."
-    die "nothing was reloaded, so the running nginx is unaffected"
+}
+
+roll_back() { restore_site; die "$1"; }
+
+fill "$HERE/nginx.conf" "${SITE_MODE[@]}" > "$SITE_FILE"
+chmod 644 "$SITE_FILE"
+ln -sfn "$SITE_FILE" "$SITE_LINK"
+
+if ! nginx -t; then
+    say ""
+    say "nginx rejected the site (output above).  Rolling back."
+    roll_back "nothing was reloaded, so the running nginx is unaffected"
+fi
+
+nginx_workers() {  # -> the PIDs of nginx's worker processes, sorted
+    local master
+    master="$(systemctl show -p MainPID --value nginx 2>/dev/null || true)"
+    [ -n "$master" ] && [ "$master" != 0 ] || return 0
+    pgrep -P "$master" 2>/dev/null | LC_ALL=C sort || true
+}
+
+if ! systemctl is-active --quiet nginx; then
+    # Nothing running, so nothing to drop.
+    systemctl start nginx || roll_back "nginx would not start with the new site (journalctl -u nginx)"
+elif [ -n "$NEEDS_RESTART" ]; then
+    say "restarting nginx: the port moves between loopback and every interface"
+    if ! systemctl restart nginx; then
+        say "nginx would not start with the new site.  Rolling back."
+        restore_site
+        systemctl start nginx || say "WARNING: nginx would not start with the previous site either."
+        die "see journalctl -u nginx"
+    fi
+else
+    # Reload, never restart: restart drops every connection nginx is serving,
+    # and on this kind of box that may include something that matters.  But
+    # `systemctl reload` succeeds even when nginx rejects the new config (it
+    # could not bind a socket, say) and goes on running the old one -- so look
+    # for what a reload that took leaves behind: a worker that was not there.
+    before="$(nginx_workers)"
+    systemctl reload nginx || roll_back "systemctl reload nginx failed (journalctl -u nginx)"
+    if command -v pgrep >/dev/null; then
+        took=""
+        for _ in $(seq 50); do
+            if [ -n "$(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(nginx_workers) | grep .)" ]; then
+                took=1
+                break
+            fi
+            sleep 0.1
+        done
+        [ -n "$took" ] || roll_back "nginx did not take the new site: its reload failed (the reason
+is at the end of /var/log/nginx/error.log), so it is still running the previous
+config -- and the previous site file is back to match."
+    else
+        say "(no pgrep, so I cannot check that the reload took)"
+    fi
 fi
 [ -z "$BACKUP" ] || rm -f "$BACKUP"
-
-# reload, never restart: restart drops every connection nginx is serving, and
-# on this kind of box that may include something that matters.
-systemctl reload nginx
-
-# A reload keeps the running config whenever nginx cannot open the new one's
-# sockets, and it cannot move a port between loopback and every interface
-# while the old socket holds it ("bind() ... Address already in use" in its
-# error log) -- yet `systemctl reload` succeeds all the same.  So look at what
-# is actually listening.
-want_addr="127.0.0.1:$PORT"
-[ -z "$PUBLIC_NAME" ] || want_addr="0.0.0.0:$PORT"
-sleep 1
-if command -v ss >/dev/null &&
-   ! ss -ltnH "sport = :$PORT" | awk '{print $4}' | grep -qxF "$want_addr"; then
-    die "nginx reloaded but kept its old sockets: nothing listens on $want_addr.
-Moving the port between loopback and every interface takes a restart, which
-drops every site's connections for a moment:  sudo systemctl restart nginx
-(the reason, if it is another one, is at the end of /var/log/nginx/error.log)"
-fi
 
 # ------------------------------------------------------------------- done  --
 
 say ""
 say "Installed."
 say ""
-if [ -n "$PUBLIC_NAME" ]; then
-    say "  https://$PUBLIC_NAME:$PORT/          the app"
-else
-    say "  http://127.0.0.1:$PORT/          the app"
-fi
+say "  $APP_URL          the app"
 say "  systemctl status $UNIT           the API"
 say "  journalctl -u $UNIT -f           its log"
 say "  sudo $0 --uninstall              undo all of this"

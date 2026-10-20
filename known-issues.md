@@ -127,17 +127,22 @@ The script has now been run for real, on a box already serving three unrelated
 sites: the unit came up (`NRestarts=0`), the site installed, nginx reloaded
 without disturbing anything else, and `deploy/verify.sh` passes 27/27 against
 the result. So the main path is not theoretical. The public mode has been run
-for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28), and so have three
-failure paths. The check that the reload took: on the switch from local to
-public nginx kept its loopback socket and the old config, `systemctl reload`
-succeeded anyway, and the check caught it; after a restart the rerun passed.
-And the refusals of a `PUBLIC_NAME` that is not a host name and of one with no
-certificate on the box, both before anything is touched.
+for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28), and a plain rerun
+of it kept the public mode, reloaded, and saw the new worker that shows the
+reload took. Some refusals have run as well, each before anything is touched:
+a `PUBLIC_NAME` that is not a host name, one with no certificate on the box,
+`PUBLIC_NAME` together with `--local`, and a switch to local without
+`--restart`. (The very first public install, before the switch check existed,
+showed why it is needed: nginx kept its loopback socket and the old config,
+and `systemctl reload` reported success.)
 
 Its other *failure* paths still have not executed:
 
 - the rollback when `nginx -t` rejects the site (restore the old
   `sites-available` file, or remove the pair, and reload nothing);
+- the rollback when a reload does not take (no new worker appears), and a
+  switch with `--restart`, including its rollback if nginx will not start;
+- the warning when nothing reloads nginx after a certificate renewal;
 - the two port-collision refusals;
 - the `www-data`-cannot-read-the-project check, which is the one most likely to
   be wrong, since it turns on `sudo -u` semantics and on which user nginx

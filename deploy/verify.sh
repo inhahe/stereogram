@@ -5,9 +5,9 @@
 #
 #   bash deploy/verify.sh
 #   PORT=9090 API_PORT=9000 bash deploy/verify.sh
-#   PUBLIC_NAME=example.com bash deploy/verify.sh     (an install made with it)
 #
-# For a public install every request still goes to this box's nginx (curl
+# A public install is recognised from the installed site (or say which, with
+# PUBLIC_NAME=example.com).  Every request still goes to this box's nginx (curl
 # --resolve pins the name to 127.0.0.1), but over https under the real name, so
 # the certificate is checked too -- and plain http on the port must redirect.
 #
@@ -23,6 +23,11 @@ set -uo pipefail
 
 PORT="${PORT:-8080}"
 API_PORT="${API_PORT:-8000}"
+SITE_FILE=/etc/nginx/sites-available/stereogram
+if [ -z "${PUBLIC_NAME:-}" ] && [ -r "$SITE_FILE" ] &&
+   grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$SITE_FILE"; then
+    PUBLIC_NAME="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$SITE_FILE" | awk 'NR == 1')"
+fi
 PUBLIC_NAME="${PUBLIC_NAME:-}"
 A="http://127.0.0.1:$API_PORT"
 if [ -n "$PUBLIC_NAME" ]; then
@@ -46,8 +51,11 @@ want() {  # want <expected-status> <label> <url>
 }
 
 want_header() {  # want_header <regex> <label> <url>
-    local re="$1" label="$2" url="$3"
-    if "${CURL[@]}" -s -D- -o /dev/null -m 30 "$url" | grep -qiE "$re"; then
+    local re="$1" label="$2" url="$3" headers
+    # Read them all first.  `curl | grep -q` fails at random under pipefail:
+    # grep exits at its match, and curl, writing the next line, gets EPIPE.
+    headers="$("${CURL[@]}" -s -D- -o /dev/null -m 30 "$url")"
+    if grep -qiE "$re" <<<"$headers"; then
         printf '  ok    %-28s %s\n' "$label" "matched"; pass=$((pass + 1))
     else
         printf '  FAIL  %-28s no header matching /%s/\n' "$label" "$re"; fail=$((fail + 1))
@@ -61,7 +69,7 @@ want 200 "/css/styles.css"         "$B/css/styles.css"
 want 200 "/js/main.js"             "$B/js/main.js"
 want 200 "/js/depth/procedural.js" "$B/js/depth/procedural.js"
 if [ -n "$PUBLIC_NAME" ]; then
-    want_header "^location: https://$PUBLIC_NAME:$PORT/js/main\.js" "plain http redirects" \
+    want_header "^location: https://${PUBLIC_NAME//./\\.}:$PORT/js/main\.js" "plain http redirects" \
         "http://127.0.0.1:$PORT/js/main.js"
 fi
 
