@@ -9,7 +9,7 @@ Why this file exists at all
 are `http.server`-specific, so everything that matters -- the proxy allow-list,
 the disk cache, the scraped pattern index, the model index -- is imported here
 rather than reimplemented.  There is exactly one copy of each rule.  If you add
-a host to ALLOWED_HOSTS, both servers get it.
+a prefix to ALLOWED_PREFIXES, both servers get it.
 
 What is *not* just a translation
 --------------------------------
@@ -45,13 +45,15 @@ import urllib.parse
 from server import (
     CACHE_DIR,
     INDEX_TTL,
+    PROXY_HEADERS,
     ROOT,
     build_model_index,
     build_pattern_index,
     fetch,
-    host_allowed,
     memoized,
     path_allowed,
+    proxy_type,
+    url_allowed,
 )
 
 SERVE_STATIC = os.environ.get("STEREO_STATIC", "1") != "0"
@@ -114,12 +116,15 @@ def resolve_static(url_path: str) -> str | None:
     return real if os.path.isfile(real) else None
 
 
-async def send_bytes(send, status: int, body: bytes, ctype: str, *, cors=False, max_age=None):
+async def send_bytes(send, status: int, body: bytes, ctype: str, *, cors=False, max_age=None,
+                     extra=()):
+    """Send a whole response.  `extra`: more (name, value) header pairs."""
     headers = [
         (b"content-type", ctype.encode("latin-1")),
         (b"content-length", str(len(body)).encode("ascii")),
         (b"cache-control", (f"public, max-age={max_age}" if max_age else "no-cache").encode("ascii")),
     ]
+    headers += [(name.lower().encode("ascii"), value.encode("latin-1")) for name, value in extra]
     if cors:
         # Only on /api/.  The page is normally same-origin with the API and does
         # not need this, but it lets the app be hosted somewhere else and still
@@ -139,11 +144,10 @@ async def handle_proxy(query: str, send) -> None:
     url = (qs.get("url") or [""])[0]
     if not url:
         return await send_error(send, 400, "missing url")
-    bits = urllib.parse.urlsplit(url)
-    if bits.scheme not in ("http", "https"):
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
         return await send_error(send, 400, "bad scheme")
-    if not host_allowed(bits.hostname or ""):
-        return await send_error(send, 403, "host not allowed: %s" % bits.hostname)
+    if not url_allowed(url):
+        return await send_error(send, 403, "url not allowed")
     try:
         # Blocking: DNS, a TLS handshake, up to NET_TIMEOUT seconds of transfer,
         # and a disk write.  Off the event loop it goes.
@@ -152,7 +156,7 @@ async def handle_proxy(query: str, send) -> None:
         return await send_error(send, exc.code, "upstream %s" % exc.code)
     except Exception as exc:
         return await send_error(send, 502, "fetch failed: %r" % (exc,))
-    await send_bytes(send, 200, body, ctype, cors=True, max_age=86400)
+    await send_bytes(send, 200, body, proxy_type(ctype), cors=True, max_age=86400, extra=PROXY_HEADERS)
 
 
 async def handle_index(name: str, build, send) -> None:

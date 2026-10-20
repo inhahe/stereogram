@@ -94,6 +94,12 @@ want 403 "proxy, blocked host"     "$B/api/proxy?url=http://evil.com/x.png"
 want 403 "proxy, lookalike suffix" "$B/api/proxy?url=http://s3.amazonaws.com.evil.com/x"
 want 403 "proxy, loopback"         "$B/api/proxy?url=http://127.0.0.1:$API_PORT/x"
 want 400 "proxy, file scheme"      "$B/api/proxy?url=file:///etc/passwd"
+# An allowed host is not enough: only the app's own prefixes, and no query
+# string, which would make one file into endless cache entries.
+want 403 "proxy, another bucket"   "$B/api/proxy?url=https://s3.amazonaws.com/another-bucket/x.html"
+want 403 "proxy, another repo"     "$B/api/proxy?url=https://raw.githubusercontent.com/someone/repo/main/x.html"
+want 403 "proxy, query string" \
+    "$B/api/proxy?url=https%3A%2F%2Fwww.transparenttextures.com%2Fpatterns%2Fknitted-netting.png%3Fn%3D1"
 
 echo
 echo "uvicorn on :$API_PORT answers the API and nothing else (STEREO_STATIC=0)"
@@ -107,6 +113,8 @@ want_header '^cache-control:.*no-cache'  "app is not cached"    "$B/js/main.js"
 want_header '^cache-control:.*max-age=86400' "asset is cached" \
     "$B/api/proxy?url=https://www.transparenttextures.com/patterns/knitted-netting.png"
 want_header '^access-control-allow-origin: \*' "proxied asset is CORS-clean" \
+    "$B/api/proxy?url=https://www.transparenttextures.com/patterns/knitted-netting.png"
+want_header '^x-content-type-options: nosniff' "proxied asset is nosniff" \
     "$B/api/proxy?url=https://www.transparenttextures.com/patterns/knitted-netting.png"
 
 echo

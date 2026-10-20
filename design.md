@@ -171,18 +171,45 @@ above that file knows which one it got. See §4.
 Verified empirically: AWS S3 elevation tiles and transparenttextures.com send no
 `Access-Control-Allow-Origin`, so drawing them to a canvas taints it and
 `getImageData` throws — and reading pixels back is the entire point. So all
-remote assets are routed through `/api/proxy?url=…`, which enforces a host
+remote assets are routed through `/api/proxy?url=…`, which enforces an
 allow-list and caches to `.cache/`. (raw.githubusercontent.com *does* send CORS
 headers but goes through the proxy anyway, for the caching. jsDelivr does not:
 three.js is resolved straight from the importmap by the browser, so the proxy
 never sees it and jsDelivr is deliberately absent from the allow-list.)
 
-`ALLOWED_HOSTS` is therefore exactly the three hosts the app reads pixels back
-from, matched as `host == h or host.endswith("." + h)`. The dot is what rejects
-`evilamazonaws.com`; using `bits.hostname` rather than the raw authority is what
-rejects `https://raw.githubusercontent.com@example.com/x.png`. Note
-`s3.amazonaws.com` and *not* a bare `amazonaws.com`, which would additionally
-admit every AWS service endpoint.
+`ALLOWED_PREFIXES` is exactly the three places the app reads pixels from — the
+`elevation-tiles-prod/terrarium/` tiles on S3, the Khronos sample models, the
+transparenttextures patterns directory — and a URL must start with one of them,
+as a string, followed only by path segments of `[A-Za-z0-9._-]` that do not
+start with a dot. It was a list of hosts until the site went public, and a host
+admits far too much: `s3.amazonaws.com` is every public bucket, and
+`raw.githubusercontent.com` every file on GitHub. Matching the string means a
+lookalike host, a port, userinfo (`…@example.com`), `http://` or a capitalised
+host simply fails to match. The segment rule shuts the other door: one file
+under endless URLs, each its own cache entry — a query string or fragment,
+percent-encoding (`%46ox.glb` is `Fox.glb`), an empty segment, and `.`/`..`,
+which an upstream may also resolve out of the prefix. `test_server.py` checks
+that every URL the model and pattern indices can produce passes, and that the
+terrain prefix is the `TILE_URL` in `js/depth/terrain.js`, since a mismatch would
+show only as a 403 in the network panel.
+
+A redirect is followed only to a URL the same rule admits (`_CheckedRedirects`),
+or an allowed URL could hand the fetch on to anywhere. And a proxied body goes
+out only as one of the types those sources send for those files (`proxy_type`:
+images, `model/gltf-binary`, `application/octet-stream`), with `nosniff` and a
+CSP `sandbox`: served as `text/html` or `image/svg+xml` in this site's origin, a
+body's script would run as the site's own.
+
+The disk cache is capped (`CACHE_MAX_BYTES`, 512 MB unless `STEREO_CACHE_MAX_MB`
+says otherwise), because the terrain alone is a billion tiles at full zoom.
+Past the cap, the least recently *used* entries go until it is back under 90%.
+Recency is the body file's access time, set by hand on every hit, because the
+modification time is what `max_age` reads (bumping it would keep an index
+"fresh" for as long as anyone asked for it), and the file system's own access
+times are often not kept — on drvfs, where the deployed cache lives, not
+reliably. A running total is counted from disk once and kept up to date; each
+eviction recounts, which also corrects drift from a second process sharing the
+directory.
 
 ### What is served, and what is merely present
 
@@ -204,8 +231,8 @@ containment against symlinks.
 ### Running under another server
 
 `server.py` keeps its logic in module-level functions, with only the `Handler`
-class tied to `http.server`. `asgi.py` therefore imports `fetch`, `host_allowed`,
-`path_allowed`, `build_pattern_index` and `build_model_index` rather than
+class tied to `http.server`. `asgi.py` therefore imports `fetch`, `url_allowed`,
+`proxy_type`, `path_allowed`, `build_pattern_index` and `build_model_index` rather than
 restating them, and adds routing plus static serving on top.
 
 The one thing that is *not* a translation: `ThreadingHTTPServer` gave every

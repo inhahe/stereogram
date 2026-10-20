@@ -1,7 +1,7 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-29 server tests, 30 end-to-end checks, 27 post-install checks (28 for a public
+46 server tests, 30 end-to-end checks, 31 post-install checks (32 for a public
 install) — all passing.**
 Nothing below is a known failure; these are limitations and debts.
 
@@ -98,27 +98,16 @@ triggers it. Proper fix is a per-URL `asyncio.Lock`/`threading.Lock` keyed by
 `cache_path(url)`, dropped once the entry lands. Pre-dates the ASGI work and is
 unchanged by it.
 
-### Public, the proxy lets anyone fill the disk
-`host_allowed()`, `fetch()` and `cache_path()` in `server.py`; `/api/proxy` on
-both front ends.
+### Public, a stranger can still make the proxy fetch terrain
+`/api/proxy`; `deploy/nginx.conf`.
 
-The allow-list is by host, so `s3.amazonaws.com` admits every public S3 bucket
-(path-style, `s3.amazonaws.com/<any bucket>/…`) and `raw.githubusercontent.com`
-every file on GitHub — not just the three things the app fetches: the
-`elevation-tiles-prod/terrarium` tiles, the transparenttextures patterns and
-the Khronos sample models. Each response may be up to `MAX_BYTES` (32 MB), and
-each is cached on disk forever, keyed by the full URL, query string included.
-On loopback that is harmless. Behind a public install (`PUBLIC_NAME`), anyone
-can fill the disk under `.cache/` and spend the box's bandwidth doing it:
-`/api/proxy?url=https://raw.githubusercontent.com/<a 30 MB file>?n=1`, `?n=2`,
-… is a new 30 MB entry each time.
-
-Proper fix: allow URL *prefixes* rather than hosts (that bucket's `terrarium/`
-tree, the Khronos sample-assets tree, the patterns directory); refuse a query
-string, which none of the three needs; cap `.cache/` in size with
-least-recently-used eviction; and perhaps `limit_req` on `/api/proxy` in the
-public nginx block. `deploy/verify.sh` already has the shape for asserting the
-refusals.
+The proxy fetches only the app's own URLs now, and `.cache/` is capped — but
+the terrain is a billion tiles at full zoom, every one of them an allowed URL.
+So on a public install anyone can still have the box download tiles one after
+another: it spends the box's bandwidth, and past the cap each new tile evicts
+an entry someone actually used. The disk can no longer fill. A `limit_req` on
+`/api/proxy` in the public nginx block would bound the rate; it needs a burst
+generous enough for the terrain source, which fetches a batch of tiles at once.
 
 ### Only `install.sh`'s happy path has been exercised
 `deploy/install.sh`.
@@ -190,8 +179,9 @@ rather than fixed.
 
 ## Dependencies on third parties
 
-These are load-bearing and outside our control. All are proxied through
-`server.py` with an explicit host allow-list and cached to `.cache/`.
+These are load-bearing and outside our control. All but jsDelivr are proxied
+through `server.py`, by an allow-list of exact URL prefixes, and cached to
+`.cache/`.
 
 - **transparenttextures.com** — the wallpaper index is *scraped* from the
   homepage HTML with a regex. A markup change breaks it. Fails soft: the UI
@@ -223,9 +213,12 @@ test blocks transparenttextures.com to prove it.
   and tear down its own server.
 - **The scrapers behind `/api/patterns` and `/api/models` are untested.** They
   need network, and they already fail soft. `tests/test_server.py` covers the
-  host allow-list, the rejection paths (lookalike hosts, loopback, `file://`,
-  credential smuggling), the cache expiry policy and the body-size cap — the
-  parts that are security-relevant or were actually wrong.
+  URL allow-list (every URL the indices produce passes; other buckets and
+  repositories, lookalike hosts, loopback, `file://`, credentials, query
+  strings, encodings and traversal do not), redirects, the content types a
+  proxied body goes out as, the cache's expiry policy, cap and eviction order,
+  and the body-size cap — the parts that are security-relevant or were
+  actually wrong.
 - **E2E is slow** (~3 min) because it does real network fetches of terrain tiles
   and glTF models, and now boots three separate pages (default, CDN-blocked,
   worker-disabled). The disk cache helps on re-runs.
@@ -238,6 +231,20 @@ test blocks transparenttextures.com to prove it.
 ---
 
 ## Resolved (kept for the record — each was a real bug)
+
+- **Public, the proxy was a relay, a page host and a way to fill the disk.**
+  Its allow-list was by host, so `s3.amazonaws.com` admitted every public
+  bucket and `raw.githubusercontent.com` every file on GitHub; each body was
+  served with the upstream's Content-Type and cached forever, keyed by the full
+  URL, query string included. Harmless on loopback, but once the site was
+  public (`PUBLIC_NAME`) anyone could fill `.cache/` with one 30 MB file asked
+  for as `?n=1`, `?n=2`, …, and — found by the review of the public install —
+  serve a page from their own bucket as `text/html` in this site's origin,
+  where its script would run as the site's. Fixed by allowing exact URL
+  prefixes followed only by plain path segments, following redirects only
+  within the same rule, serving bodies only as image or model types with
+  `nosniff` and a CSP sandbox, and capping the cache with least-recently-used
+  eviction.
 
 - **The server handed out the whole project directory.** `SimpleHTTPRequestHandler`
   serves its `directory=` argument, which here is the repository root — so

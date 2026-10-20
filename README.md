@@ -50,7 +50,7 @@ API that nginx owns the static files and point a site at the project:
 STEREO_STATIC=0 .venv/bin/uvicorn asgi:app --port 8000
 ```
 
-nginx **cannot** replace the API. `/api/proxy` checks a host allow-list, caps the
+nginx **cannot** replace the API. `/api/proxy` checks a URL allow-list, caps the
 body, and keeps a disk cache keyed by the target URL; `/api/patterns` scrapes
 HTML with a regex. A `proxy_pass` to a client-supplied URL would need a resolver
 and would relay anywhere, which is the thing the allow-list exists to prevent.
@@ -118,8 +118,9 @@ running its old config, the previous site file is put back to match.
 
 Afterwards, `bash deploy/verify.sh` checks the result over HTTP — that the app
 is served, that `server.py`, the docs, the tests and the `.venv` are *not*, that
-traversal is refused, and that the proxy still enforces its host allow-list
-through nginx. Read-only, so it is safe against a live install. A public
+traversal is refused, and that the proxy still enforces its allow-list through
+nginx — other hosts, other buckets and repositories on the allowed ones, query
+strings — and serves what it fetches with `nosniff`. Read-only, so it is safe against a live install. A public
 install it recognises from the installed site, and asks the same questions of
 this box's nginx over `https://` under the real name — so the certificate is
 checked too — plus whether plain `http://` redirects.
@@ -137,7 +138,7 @@ By hand instead: both files are templates with `@PROJECT@`, `@PORT@` and
 
 ```
 npm test                      # engine, wallpaper and height-field properties; headless, no network
-python tests/test_server.py   # proxy allow-list, static allow-list, cache policy, size cap; offline
+python tests/test_server.py   # proxy allow-list and redirects, static allow-list, cache policy and cap; offline
 npm run bench                 # throughput and cost breakdown
 npm run sweep                 # heal-rate vs. churn/fidelity table
 npm run test:browser          # end-to-end; needs `python server.py` running, and network
@@ -190,9 +191,14 @@ change at all.
 AWS S3 and transparenttextures.com send no `Access-Control-Allow-Origin`, so
 drawing their images to a canvas taints it and `getImageData` throws — and
 reading pixels back is the whole point. Everything remote therefore goes through
-`/api/proxy?url=…`, which enforces a host allow-list, caps a response at
-32 MB, and caches to `.cache/` — permanently for assets, hourly for the scraped
-tile index.
+`/api/proxy?url=…`. It fetches only what the app uses: URLs under three exact
+prefixes (the S3 terrain tiles, the Khronos sample models, the transparenttextures
+patterns), with nothing but plain path segments after them — no query string,
+no percent-encoding, no `..` — and follows a redirect only to a URL that passes
+the same test. It caps a response at 32 MB, serves it only as an image or model
+type (with `nosniff`), and caches it in `.cache/` — permanently for assets,
+hourly for the scraped tile index — up to 512 MB in all
+(`STEREO_CACHE_MAX_MB`), past which the least recently used entries go.
 
 ## Layout
 

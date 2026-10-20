@@ -1,16 +1,18 @@
-"""Tests for server.py -- chiefly the proxy's host allow-list.
+"""Tests for server.py -- chiefly what the proxy will fetch, and its disk cache.
 
 The allow-list is the only thing standing between /api/proxy and an open relay:
 the endpoint takes an arbitrary URL from the query string and fetches it with the
-server's own network access.  Everything here runs offline; the cases that would
-otherwise reach the network are all ones that must be *rejected* before any fetch
-is attempted.
+server's own network access, then keeps the body on disk.  Everything here runs
+offline; the cases that would otherwise reach the network are all ones that must
+be *rejected* before any fetch is attempted, and the redirect tests talk to a
+server of their own on loopback.
 
     python tests/test_server.py          (or: python -m unittest discover tests)
 """
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -20,62 +22,103 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, HERE)
 
 import server  # noqa: E402
 
+TILE = server.TERRAIN_TILES + "12/1205/1539.png"
+MODEL = server.GLTF_BASE + "/Fox/glTF-Binary/Fox.glb"
+PATTERN = server.TT_PATTERNS + "knitted-netting.png"
 
-class HostAllowList(unittest.TestCase):
-    def test_accepts_the_hosts_we_actually_use(self):
-        for host in (
-            "s3.amazonaws.com",
-            "elevation-tiles-prod.s3.amazonaws.com",
-            "raw.githubusercontent.com",
-            "www.transparenttextures.com",
-            "transparenttextures.com",
+
+class UrlAllowList(unittest.TestCase):
+    def test_accepts_what_the_app_fetches(self):
+        for url in (TILE, MODEL, PATTERN):
+            self.assertTrue(server.url_allowed(url), url)
+
+    def test_every_url_the_app_can_ask_for_is_allowed(self):
+        # The model list and the pattern list are the only ways a URL reaches
+        # the proxy, besides the terrain tiles -- so all of them must pass, or
+        # the app breaks with no error but a 403 in the network panel.
+        models = json.loads(server.build_model_index()[0])["models"]
+        for m in models:
+            self.assertTrue(server.url_allowed(m["url"]), m["url"])
+        for name in server.TT_FEATURED:
+            self.assertTrue(server.url_allowed(server.TT_PATTERNS + name), name)
+
+    def test_the_terrain_prefix_is_the_one_the_page_uses(self):
+        with open(os.path.join(HERE, "js", "depth", "terrain.js"), encoding="utf-8") as fh:
+            js = re.search(r'const TILE_URL = "([^"]+)"', fh.read()).group(1)
+        self.assertEqual(js + "/", server.TERRAIN_TILES)
+
+    def test_rejects_anything_else_on_the_same_hosts(self):
+        # A host admits far more than the app uses: every public bucket on
+        # s3.amazonaws.com, every file on GitHub.
+        for url in (
+            "https://s3.amazonaws.com/someone-elses-bucket/x.html",
+            "https://s3.amazonaws.com/elevation-tiles-prod/geotiff/1/2/3.tif",
+            "https://raw.githubusercontent.com/attacker/repo/main/x.html",
+            "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/dev/Models/Fox.glb",
+            "https://www.transparenttextures.com/",
+            "https://www.transparenttextures.com/patterns.html",
         ):
-            self.assertTrue(server.host_allowed(host), host)
+            self.assertFalse(server.url_allowed(url), url)
 
-    def test_matching_is_case_insensitive_and_ignores_the_port(self):
-        self.assertTrue(server.host_allowed("S3.AmazonAWS.Com"))
-        self.assertTrue(server.host_allowed("s3.amazonaws.com:8080"))
-
-    def test_rejects_hosts_the_app_never_reads_pixels_from(self):
-        # The allow-list used to carry a bare "amazonaws.com", which admits every
-        # AWS service endpoint and not just the S3 bucket we read tiles from --
-        # far wider than anything here needs.  jsDelivr and unpkg were listed too
-        # but are never proxied: three.js is loaded from the importmap by the
-        # browser directly, which works precisely because jsDelivr sends CORS.
-        for host in (
-            "ec2.amazonaws.com",
-            "sqs.us-east-1.amazonaws.com",
-            "amazonaws.com",
-            "cdn.jsdelivr.net",
-            "unpkg.com",
-            "upload.wikimedia.org",
-        ):
-            self.assertFalse(server.host_allowed(host), host)
-
-    def test_rejects_lookalikes(self):
-        # Each of these contains an allowed host as a substring, which is exactly
-        # the mistake a naive `in` check would make.
-        for host in (
-            "evilamazonaws.com",            # missing the dot separator
-            "amazonaws.com.attacker.net",   # allowed name as a left-hand label
-            "transparenttextures.com.evil", # ditto, with a trailing label
-            "notraw.githubusercontent.com.bad",
-            "raw.githubusercontent.com.evil.net",
-            "localhost",
-            "127.0.0.1",
-            "169.254.169.254",              # cloud metadata endpoint
+    def test_rejects_other_hosts_and_lookalikes(self):
+        for url in (
+            "https://elevation-tiles-prod.s3.amazonaws.com/terrarium/1/2/3.png",
+            "https://s3.amazonaws.com.evil.net/elevation-tiles-prod/terrarium/1/2/3.png",
+            "https://S3.amazonaws.com/elevation-tiles-prod/terrarium/1/2/3.png",
+            "https://s3.amazonaws.com:443/elevation-tiles-prod/terrarium/1/2/3.png",
+            "https://x@s3.amazonaws.com/elevation-tiles-prod/terrarium/1/2/3.png",
+            "http://s3.amazonaws.com/elevation-tiles-prod/terrarium/1/2/3.png",
+            "http://127.0.0.1:8000/api/models",
+            "http://169.254.169.254/latest/meta-data/",
             "",
         ):
-            self.assertFalse(server.host_allowed(host), host)
+            self.assertFalse(server.url_allowed(url), url)
 
-    def test_rejects_none(self):
-        self.assertFalse(server.host_allowed(None))
+    def test_rejects_every_way_of_spelling_one_file_twice(self):
+        # Each of these is (or could be served as) an allowed file under a new
+        # URL -- a new cache entry every time, which is how a stranger fills
+        # the disk with one 30 MB file.
+        for url in (
+            TILE + "?n=1",
+            TILE + "?",
+            TILE + "#1",
+            server.TERRAIN_TILES + "12/1205/%31539.png",
+            server.TERRAIN_TILES + "12//1205/1539.png",
+            server.TERRAIN_TILES + "12/./1205/1539.png",
+            server.TT_PATTERNS + "x.png;v=1",
+        ):
+            self.assertFalse(server.url_allowed(url), url)
+
+    def test_rejects_ways_out_of_the_prefix(self):
+        for url in (
+            server.GLTF_BASE + "/../../../attacker/repo/main/x.html",
+            server.GLTF_BASE + "/%2e%2e/x.glb",
+            server.GLTF_BASE + "/Fox%2f..%2fx.glb",
+            server.GLTF_BASE + "/Fox\\..\\x.glb",
+            server.GLTF_BASE + "/.hidden",
+            server.GLTF_BASE + "/",
+            server.GLTF_BASE + "Evil/x.glb",
+        ):
+            self.assertFalse(server.url_allowed(url), url)
+
+
+class ProxyType(unittest.TestCase):
+    def test_what_the_sources_send_passes(self):
+        self.assertEqual(server.proxy_type("image/png"), "image/png")
+        self.assertEqual(server.proxy_type("Image/PNG; charset=binary"), "image/png")
+        self.assertEqual(server.proxy_type("application/octet-stream"), "application/octet-stream")
+
+    def test_anything_a_browser_would_run_becomes_octet_stream(self):
+        for ctype in ("text/html", "text/html; charset=utf-8", "image/svg+xml",
+                      "application/xhtml+xml", "text/javascript", "application/pdf", "", None):
+            self.assertEqual(server.proxy_type(ctype), "application/octet-stream", ctype)
 
 
 class FakeResponse:
@@ -110,6 +153,7 @@ class DiskCache(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self._swap("CACHE_DIR", tmp)
+        self._swap("_cache_bytes", None)
         self.calls = []
 
     def _swap(self, name, value):
@@ -125,7 +169,7 @@ class DiskCache(unittest.TestCase):
         """
         self.calls = []
 
-        def fake(url):
+        def fake(url, allow=None):
             self.calls.append(url)
             if exc:
                 raise exc
@@ -191,14 +235,127 @@ class DiskCache(unittest.TestCase):
             server.fetch(self.URL)
         self.assertFalse(os.path.exists(server.cache_path(self.URL)))
 
+    def test_an_entry_evicted_before_it_is_read_is_fetched_again(self):
+        self.stub(b"one")
+        server.fetch(self.URL)
+        os.remove(server.cache_path(self.URL) + ".type")  # half-evicted
+        self.stub(b"two")
+        self.assertEqual(server.fetch(self.URL)[0], b"two")
+
+
+class CacheCap(unittest.TestCase):
+    """
+    The cache had no bound: every proxied body was kept forever, so a stranger
+    asking for the terrain tile by tile -- a billion of them at full zoom --
+    could fill the disk.  Now it is capped, and the least recently *used*
+    entries go first.
+    """
+
+    def setUp(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name, value in (("CACHE_DIR", tmp), ("_cache_bytes", None), ("CACHE_MAX_BYTES", 1000)):
+            old = getattr(server, name)
+            self.addCleanup(setattr, server, name, old)
+            setattr(server, name, value)
+        old = server.fetch_remote
+        self.addCleanup(setattr, server, "fetch_remote", old)
+        server.fetch_remote = lambda url, allow=None: (b"x" * 300, "image/png")
+        self.clock = 1_000_000_000.0
+
+    def put(self, name):
+        """Fetch a 300-byte body, its last use a second after the previous one's."""
+        server.fetch("http://x/" + name)
+        self.use(name)
+
+    def use(self, name):
+        self.clock += 1
+        path = server.cache_path("http://x/" + name)
+        os.utime(path, (self.clock, os.stat(path).st_mtime))
+
+    def present(self):
+        return {n for n in "abcdefgh" if os.path.exists(server.cache_path("http://x/" + n))}
+
+    def test_the_cache_stays_under_its_cap(self):
+        for n in "abcdefgh":
+            self.put(n)
+        sizes = sum(os.path.getsize(os.path.join(server.CACHE_DIR, f))
+                    for f in os.listdir(server.CACHE_DIR) if "." not in f)
+        self.assertLessEqual(sizes, server.CACHE_MAX_BYTES)
+
+    def test_the_least_recently_used_go_first(self):
+        for n in "abc":
+            self.put(n)             # 900 bytes: under the cap
+        self.use("a")               # a is now the most recently used
+        self.put("d")               # 1200 > 1000: evict to 900 at most
+        self.assertEqual(self.present(), {"a", "c", "d"})
+
+    def test_a_hit_counts_as_a_use(self):
+        for n in "abc":
+            self.put(n)
+        server.fetch("http://x/a")  # served from disk, which must refresh a's recency
+        self.put("d")
+        self.assertIn("a", self.present())
+        self.assertNotIn("b", self.present())
+
+    # The test above passes on a file system that updates access times on its
+    # own when a file is read (NTFS, Linux under relatime) -- recorded or not.
+    # drvfs, where the deployed cache lives, cannot be relied on to, so these
+    # two pin down the recording itself.
+    def test_touch_moves_the_last_use_and_not_the_age(self):
+        self.put("a")
+        path = server.cache_path("http://x/a")
+        os.utime(path, (1000, 2000))
+        server._touch(path)
+        self.assertGreater(os.stat(path).st_atime, time.time() - 60)
+        self.assertEqual(os.stat(path).st_mtime, 2000)
+
+    def test_a_hit_records_a_use(self):
+        self.put("a")
+        touched = []
+        old = server._touch
+        self.addCleanup(setattr, server, "_touch", old)
+        server._touch = touched.append
+        server.fetch("http://x/a")
+        self.assertEqual(touched, [server.cache_path("http://x/a")])
+
+    def test_a_hit_keeps_the_age_an_index_expires_by(self):
+        # Recency lives in the access time because the modification time is
+        # what max_age reads: a hit that bumped it would keep an index fresh
+        # for as long as anyone kept asking for it.
+        server.fetch("http://x/i", max_age=3600)
+        path = server.cache_path("http://x/i")
+        written = time.time() - 1800
+        os.utime(path, (written, written))
+        server.fetch("http://x/i", max_age=3600)  # a hit: 30 minutes old, still fresh
+        self.assertAlmostEqual(os.stat(path).st_mtime, written, delta=1)
+        self.assertGreater(os.stat(path).st_atime, written + 1000)
+
+    def test_the_entry_just_written_is_never_the_one_evicted(self):
+        server.CACHE_MAX_BYTES = 100  # smaller than one body
+        self.put("a")
+        self.assertIn("a", self.present())
+
+    def test_an_existing_cache_over_the_cap_is_trimmed_on_the_next_write(self):
+        for i, n in enumerate("abcdef"):
+            path = server.cache_path("http://x/" + n)
+            with open(path, "wb") as fh:
+                fh.write(b"y" * 300)
+            with open(path + ".type", "w", encoding="utf-8") as fh:
+                fh.write("image/png")
+            os.utime(path, (1000 + i, 1000 + i))
+        self.put("g")
+        self.assertEqual(self.present(), {"e", "f", "g"})
+        self.assertFalse(os.path.exists(server.cache_path("http://x/a") + ".type"))
+
 
 class BodySizeCap(unittest.TestCase):
     """`resp.read()` with no limit pulls an arbitrarily large body into memory."""
 
     def install(self, resp):
-        self._old = urllib.request.urlopen
-        urllib.request.urlopen = lambda req, timeout=None: resp
-        self.addCleanup(lambda: setattr(urllib.request, "urlopen", self._old))
+        old = server._urlopen
+        server._urlopen = lambda req, timeout, allow: resp
+        self.addCleanup(setattr, server, "_urlopen", old)
 
     def test_a_body_at_the_cap_is_accepted(self):
         self.install(FakeResponse(b"x" * server.MAX_BYTES))
@@ -223,6 +380,53 @@ class BodySizeCap(unittest.TestCase):
             server.fetch_remote("http://x/declared-huge")
 
 
+class Redirects(unittest.TestCase):
+    """A URL on the allow-list must not be able to hand the fetch on to one
+    that is not: a redirect is followed only to a URL the same rule admits."""
+
+    @classmethod
+    def setUpClass(cls):
+        class Hops(BaseHTTPRequestHandler):
+            def do_GET(self):
+                targets = {"/hop": "/elsewhere", "/ok-hop": "/ok-target"}
+                if self.path in targets:
+                    self.send_response(302)
+                    self.send_header("Location", targets[self.path])
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"reached " + self.path.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Hops)
+        cls.base = "http://127.0.0.1:%d" % cls.httpd.server_address[1]
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def test_a_redirect_off_the_allow_list_is_refused(self):
+        allow = lambda u: not u.endswith("/elsewhere")  # noqa: E731
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            server.fetch_remote(self.base + "/hop", allow)
+        self.assertEqual(cm.exception.code, 403)
+        cm.exception.close()
+
+    def test_a_redirect_the_rule_admits_is_followed(self):
+        allow = lambda u: u.startswith(self.base + "/ok")  # noqa: E731
+        body, _ = server.fetch_remote(self.base + "/ok-hop", allow)
+        self.assertEqual(body, b"reached /ok-target")
+
+
 class ProxyEndpoint(unittest.TestCase):
     """Drive the real handler over a loopback socket on an ephemeral port."""
 
@@ -238,16 +442,18 @@ class ProxyEndpoint(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
 
-    def get(self, path):
+    def get(self, path, headers=None):
         try:
             with urllib.request.urlopen(self.base + path, timeout=10) as r:
+                if headers is not None:
+                    headers.update({k.lower(): v for k, v in r.headers.items()})
                 return r.status, r.read()
         except urllib.error.HTTPError as exc:
             with exc:  # else the unclosed handle shows up as a ResourceWarning
                 return exc.code, exc.read()
 
-    def proxy(self, url):
-        return self.get("/api/proxy?url=" + urllib.parse.quote(url, safe=""))
+    def proxy(self, url, headers=None):
+        return self.get("/api/proxy?url=" + urllib.parse.quote(url, safe=""), headers)
 
     def test_missing_url_is_rejected(self):
         code, _ = self.get("/api/proxy")
@@ -257,6 +463,33 @@ class ProxyEndpoint(unittest.TestCase):
         code, body = self.proxy("https://example.com/evil.png")
         self.assertEqual(code, 403)
         self.assertIn("not allowed", json.loads(body)["error"])
+
+    def test_off_prefix_and_query_strings_are_refused_before_any_fetch(self):
+        old = server.fetch_remote
+        self.addCleanup(setattr, server, "fetch_remote", old)
+        server.fetch_remote = lambda *a, **k: self.fail("fetched a URL it should have refused")
+        for url in ("https://s3.amazonaws.com/someone-elses-bucket/x.html",
+                    "https://raw.githubusercontent.com/attacker/repo/main/x.html",
+                    TILE + "?n=1"):
+            code, _ = self.proxy(url)
+            self.assertEqual(code, 403, url)
+
+    def test_a_proxied_body_cannot_run_as_a_page(self):
+        # Were an allowed upstream ever to send HTML, it must not be served as
+        # HTML: in this site's origin its script would run.
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name, value in (("CACHE_DIR", tmp), ("_cache_bytes", None),
+                            ("fetch_remote", lambda url, allow=None: (b"<script>", "text/html"))):
+            old = getattr(server, name)
+            self.addCleanup(setattr, server, name, old)
+            setattr(server, name, value)
+        headers = {}
+        code, body = self.proxy(PATTERN, headers)
+        self.assertEqual((code, body), (200, b"<script>"))
+        self.assertEqual(headers["content-type"], "application/octet-stream")
+        self.assertEqual(headers["x-content-type-options"], "nosniff")
+        self.assertIn("sandbox", headers["content-security-policy"])
 
     def test_localhost_is_refused(self):
         # An open relay onto loopback would expose anything else bound locally.
