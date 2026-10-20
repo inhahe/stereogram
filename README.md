@@ -8,6 +8,8 @@ classic algorithm sits near 100 % forever.
 
 ![the fox model, as a stereogram in the knitted-netting tile](.shots/00-default.png)
 
+**Live preview:** [inhahe.com:8080](https://inhahe.com:8080/)
+
 ## Run it
 
 ```
