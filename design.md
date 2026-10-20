@@ -224,12 +224,20 @@ client-supplied URL needs a resolver and relays anywhere.
 ### Surviving a reboot
 
 `deploy/nginx.conf` and `deploy/stereogram.service` are templates with
-`@PROJECT@`, `@USER@`, `@GROUP@`, `@PORT@` and `@API_PORT@` in them, and
-`deploy/install.sh` is the only thing that fills them in — there is no
+`@PROJECT@`, `@USER@`, `@GROUP@`, `@PORT@`, `@API_PORT@` and `@PUBLIC_NAME@` in
+them, and `deploy/install.sh` is the only thing that fills them in — there is no
 hand-edited copy to drift. It derives the project directory from its own
 location, so the same script works from a checkout anywhere.
 
-Three decisions in it are worth stating, because each is a failure that has a
+The site has two modes, and the template holds both: lines marked
+`# local-only` (loopback, the default) and lines commented `#public ` (every
+interface, TLS with the Let's Encrypt certificate for `PUBLIC_NAME`, and
+`error_page 497` turning plain HTTP on the TLS port into a redirect). The
+installer deletes one set and keeps the other, so a reinstall reproduces
+whichever mode it was asked for instead of reverting a hand edit to the
+`listen` lines.
+
+Four decisions in it are worth stating, because each is a failure that has a
 misleading symptom:
 
 - **Validate before reloading.** The site is written, symlinked, and then run
@@ -247,6 +255,13 @@ misleading symptom:
 - **Check nginx's own user can read the project.** nginx serves the files as
   `www-data`, and a checkout under a 0750 home directory produces 403s with
   nothing in the error log. The installer tests it up front and says so.
+- **Check the reload took.** When nginx cannot open the new config's sockets
+  it keeps running the old config, and `systemctl reload` succeeds anyway —
+  which is exactly what happens on a switch between local and public, since a
+  port cannot move from `127.0.0.1` to every interface while the old socket
+  holds it. So after reloading, the installer asks `ss` whether anything listens
+  on the address the new config names, and fails with the remedy (a restart,
+  which drops every site's connections, so it is not done unasked) if not.
 
 `deploy/verify.sh` is the counterpart: it asks the *running* install the
 questions the config is supposed to answer. Reading a config is not evidence —

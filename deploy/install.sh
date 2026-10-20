@@ -8,6 +8,11 @@
 #
 # Ports can be overridden:  sudo PORT=9090 API_PORT=9000 deploy/install.sh
 #
+# Public rather than loopback-only:  sudo PUBLIC_NAME=example.com deploy/install.sh
+# listens on every interface with TLS, using the Let's Encrypt certificate that
+# must already be in /etc/letsencrypt/live/<name>/ (see deploy/nginx.conf).
+# Opening the port in any firewall or router in front of the box is up to you.
+#
 # It is idempotent -- running it again just rewrites both files and reloads.
 #
 # The one rule this script exists to enforce: *never* leave a file in
@@ -21,6 +26,7 @@ set -euo pipefail
 
 PORT="${PORT:-8080}"          # nginx, the address you actually open
 API_PORT="${API_PORT:-8000}"  # uvicorn, loopback only, behind nginx
+PUBLIC_NAME="${PUBLIC_NAME:-}"  # empty: nginx on loopback only
 UNIT=stereogram
 SITE=stereogram
 
@@ -40,6 +46,22 @@ die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 # `sed 's|@X@|...|'` is how the templates get filled in, so a path containing
 # the delimiter would corrupt them silently.  Vanishingly unlikely; still.
 case "$PROJECT" in *'|'*) die "project path contains '|', which I use as a sed delimiter: $PROJECT";; esac
+
+if [ -n "$PUBLIC_NAME" ]; then
+    case "$PUBLIC_NAME" in
+        # Letters, digits, hyphens and dots; no empty label, and no label
+        # that starts or ends with a hyphen.
+        *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)
+            die "PUBLIC_NAME is not a host name: $PUBLIC_NAME";;
+    esac
+    # nginx -t would catch a missing certificate too, but only after the site
+    # is written, and its message names a file rather than the cause.
+    for f in fullchain.pem privkey.pem; do
+        [ -r "/etc/letsencrypt/live/$PUBLIC_NAME/$f" ] ||
+            die "no /etc/letsencrypt/live/$PUBLIC_NAME/$f: PUBLIC_NAME needs that name's
+certificate on this box already (certbot certonly ... -d $PUBLIC_NAME)"
+    done
+fi
 
 # --------------------------------------------------------------- uninstall --
 
@@ -150,11 +172,17 @@ fi
 # --------------------------------------------------------------- the units --
 
 fill() {  # fill placeholders: fill <template>
-    sed -e "s|@PROJECT@|$PROJECT|g" \
+    # Local or public: deploy/nginx.conf marks the lines of each.
+    local mode=(-e '/^[[:space:]]*#public /d')
+    [ -z "$PUBLIC_NAME" ] ||
+        mode=(-e '/# local-only$/d' -e 's|^\([[:space:]]*\)#public |\1|')
+    sed "${mode[@]}" \
+        -e "s|@PROJECT@|$PROJECT|g" \
         -e "s|@USER@|$RUN_USER|g" \
         -e "s|@GROUP@|$RUN_GROUP|g" \
         -e "s|@PORT@|$PORT|g" \
-        -e "s|@API_PORT@|$API_PORT|g" "$1"
+        -e "s|@API_PORT@|$API_PORT|g" \
+        -e "s|@PUBLIC_NAME@|$PUBLIC_NAME|g" "$1"
 }
 
 step "installing $UNIT_FILE"
@@ -211,16 +239,41 @@ fi
 # on this kind of box that may include something that matters.
 systemctl reload nginx
 
+# A reload keeps the running config whenever nginx cannot open the new one's
+# sockets, and it cannot move a port between loopback and every interface
+# while the old socket holds it ("bind() ... Address already in use" in its
+# error log) -- yet `systemctl reload` succeeds all the same.  So look at what
+# is actually listening.
+want_addr="127.0.0.1:$PORT"
+[ -z "$PUBLIC_NAME" ] || want_addr="0.0.0.0:$PORT"
+sleep 1
+if command -v ss >/dev/null &&
+   ! ss -ltnH "sport = :$PORT" | awk '{print $4}' | grep -qxF "$want_addr"; then
+    die "nginx reloaded but kept its old sockets: nothing listens on $want_addr.
+Moving the port between loopback and every interface takes a restart, which
+drops every site's connections for a moment:  sudo systemctl restart nginx
+(the reason, if it is another one, is at the end of /var/log/nginx/error.log)"
+fi
+
 # ------------------------------------------------------------------- done  --
 
 say ""
 say "Installed."
 say ""
-say "  http://127.0.0.1:$PORT/          the app"
+if [ -n "$PUBLIC_NAME" ]; then
+    say "  https://$PUBLIC_NAME:$PORT/          the app"
+else
+    say "  http://127.0.0.1:$PORT/          the app"
+fi
 say "  systemctl status $UNIT           the API"
 say "  journalctl -u $UNIT -f           its log"
 say "  sudo $0 --uninstall              undo all of this"
 say ""
 say "Both survive a reboot: the unit is enabled, the site is in sites-enabled."
-say "nginx listens on loopback only.  To reach it from the LAN, edit the"
-say "listen lines in $SITE_FILE -- and read the note above them first."
+if [ -n "$PUBLIC_NAME" ]; then
+    say "nginx listens on every interface, port $PORT, with TLS for $PUBLIC_NAME."
+    say "Open that port in any firewall or router in front of this box."
+else
+    say "nginx listens on loopback only.  To publish it, run me again with"
+    say "PUBLIC_NAME=<a name this box has a certificate for>."
+fi

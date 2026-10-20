@@ -1,7 +1,8 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-29 server tests, 30 end-to-end checks, 27 post-install checks — all passing.**
+29 server tests, 30 end-to-end checks, 27 post-install checks (28 for a public
+install) — all passing.**
 Nothing below is a known failure; these are limitations and debts.
 
 ---
@@ -97,15 +98,43 @@ triggers it. Proper fix is a per-URL `asyncio.Lock`/`threading.Lock` keyed by
 `cache_path(url)`, dropped once the entry lands. Pre-dates the ASGI work and is
 unchanged by it.
 
+### Public, the proxy lets anyone fill the disk
+`host_allowed()`, `fetch()` and `cache_path()` in `server.py`; `/api/proxy` on
+both front ends.
+
+The allow-list is by host, so `s3.amazonaws.com` admits every public S3 bucket
+(path-style, `s3.amazonaws.com/<any bucket>/…`) and `raw.githubusercontent.com`
+every file on GitHub — not just the three things the app fetches: the
+`elevation-tiles-prod/terrarium` tiles, the transparenttextures patterns and
+the Khronos sample models. Each response may be up to `MAX_BYTES` (32 MB), and
+each is cached on disk forever, keyed by the full URL, query string included.
+On loopback that is harmless. Behind a public install (`PUBLIC_NAME`), anyone
+can fill the disk under `.cache/` and spend the box's bandwidth doing it:
+`/api/proxy?url=https://raw.githubusercontent.com/<a 30 MB file>?n=1`, `?n=2`,
+… is a new 30 MB entry each time.
+
+Proper fix: allow URL *prefixes* rather than hosts (that bucket's `terrarium/`
+tree, the Khronos sample-assets tree, the patterns directory); refuse a query
+string, which none of the three needs; cap `.cache/` in size with
+least-recently-used eviction; and perhaps `limit_req` on `/api/proxy` in the
+public nginx block. `deploy/verify.sh` already has the shape for asserting the
+refusals.
+
 ### Only `install.sh`'s happy path has been exercised
 `deploy/install.sh`.
 
 The script has now been run for real, on a box already serving three unrelated
 sites: the unit came up (`NRestarts=0`), the site installed, nginx reloaded
 without disturbing anything else, and `deploy/verify.sh` passes 27/27 against
-the result. So the main path is not theoretical.
+the result. So the main path is not theoretical. The public mode has been run
+for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28), and so have three
+failure paths. The check that the reload took: on the switch from local to
+public nginx kept its loopback socket and the old config, `systemctl reload`
+succeeded anyway, and the check caught it; after a restart the rerun passed.
+And the refusals of a `PUBLIC_NAME` that is not a host name and of one with no
+certificate on the box, both before anything is touched.
 
-Its *failure* paths still are. None of these has ever executed:
+Its other *failure* paths still have not executed:
 
 - the rollback when `nginx -t` rejects the site (restore the old
   `sites-available` file, or remove the pair, and reload nothing);
