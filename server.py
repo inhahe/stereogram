@@ -18,6 +18,7 @@ readable pixel data, so it all comes through here.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import json
 import os
@@ -50,7 +51,8 @@ ALLOWED_PREFIXES = (TERRAIN_TILES, GLTF_BASE + "/", TT_PATTERNS)
 # string or fragment (`?n=1`, `?n=2`, ...), percent-encoding (`%46ox.glb` is
 # `Fox.glb`), an empty segment (`a//b`), or `.` and `..`, which a server may
 # also resolve out of the prefix altogether.  Every URL the app sends fits.
-_SEGMENT = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\Z")
+SEGMENT = r"[A-Za-z0-9_-][A-Za-z0-9._-]*"
+_SEGMENT = re.compile(SEGMENT + r"\Z")
 
 # The types a proxied body may go out as: what those sources send for what the
 # app fetches (GitHub serves .glb as octet-stream).  Anything else -- above all
@@ -98,13 +100,21 @@ MAX_BYTES = 32 * 1024 * 1024
 # effectively immutable.
 INDEX_TTL = 3600
 
-# Cap on .cache/ as a whole, in bytes of cached bodies (each body's few-byte
-# `.type` beside it is not counted).  Past it, the entries used least recently
-# are deleted until the cache is back under 90% of it.  Everything the app can
-# fetch fits many times over -- the models are a few MB each, a pattern or a
-# terrain tile tens of KB -- but the terrain alone is a billion tiles at full
-# zoom, so without a cap a stranger asking for them one by one fills the disk.
+# Caps on .cache/ as a whole: the disk it takes, and how many entries it holds.
+# Past either, the entries used least recently are deleted until it is back
+# under 90% of both.  Everything the app can fetch fits many times over -- the
+# models are a few MB each, a pattern or a terrain tile tens of KB -- but the
+# terrain alone is a billion tiles at full zoom, so without a cap a stranger
+# asking for them one by one fills the disk.
+#
+# The disk an entry takes is counted as its body rounded up to whole 4 KiB
+# blocks, plus a block for its `.type` (`_footprint`): what the two files take
+# on ext4, and about what they take on NTFS.  Bytes alone would let tiny bodies
+# -- a few-hundred-byte tile of flat ground -- take many times the cap.  The
+# entry count bounds the directory itself, which each startup scans once.
 CACHE_MAX_BYTES = int(os.environ.get("STEREO_CACHE_MAX_MB", "512")) * 1024 * 1024
+CACHE_MAX_ENTRIES = int(os.environ.get("STEREO_CACHE_MAX_ENTRIES", "20000"))
+_BLOCK = 4096
 
 _mem_lock = threading.Lock()
 _mem_cache: dict[str, tuple[float, bytes, str]] = {}  # key -> (expiry, body, ctype)
@@ -142,10 +152,15 @@ def cache_path(url: str) -> str:
 
 
 def _read_cache(path: str) -> tuple[bytes, str]:
+    """A cached body and its type -- which counts as a use of the entry."""
     with open(path, "rb") as fh:
         body = fh.read()
+        _touch(fh)
     with open(path + ".type", "r", encoding="utf-8") as fh:
         ctype = fh.read().strip()
+    with _cache_lock:
+        if _index is not None and path in _index:
+            _index[path][0] = time.time()
     return body, ctype
 
 
@@ -159,28 +174,45 @@ def _write_cache(path: str, body: bytes, ctype: str) -> None:
         fh.write(ctype)
 
 
-# Least recently used is tracked in each body file's access time, set by hand
-# on every hit (`_touch`): its modification time is the age of the content,
-# which `fetch()`'s max_age reads, and the file system's own access times are
-# often not kept at all (noatime, relatime, drvfs).
+# Which entries were used least recently is kept in memory, in `_index`: built
+# from one scan of CACHE_DIR the first time something is written, then kept up
+# to date by every write, hit and eviction, so evicting never rescans the
+# directory -- on drvfs, where the deployed cache lives, each stat is a round
+# trip.  Each body file's access time is set on every hit as well (`_touch`),
+# so recency survives a restart; that is the only use of access times, since
+# the modification time is the age of the content, which `fetch()`'s max_age
+# reads, and file systems often do not keep access times themselves.  A second
+# process writing to the same directory is not seen until this one restarts.
 _cache_lock = threading.Lock()
-_cache_bytes: int | None = None  # running total of cached bodies; None: not yet counted
+_index: dict[str, list] | None = None  # body path -> [last use, footprint]; None: not built
+_index_bytes = 0                       # the footprints in _index, summed
 
 
-def _touch(path: str) -> None:
+def _footprint(size: int) -> int:
+    """The disk an entry with a `size`-byte body is counted as taking."""
+    return _BLOCK * (-(-size // _BLOCK) + 1)
+
+
+def _touch(fh) -> None:
+    """Mark the open cache file `fh` used now, keeping its modification time.
+    Through the open file where the platform allows, so that a refresh which
+    replaced the file meanwhile (a new inode) cannot get the old one's time."""
     try:
-        os.utime(path, (time.time(), os.stat(path).st_mtime))
+        mtime_ns = os.fstat(fh.fileno()).st_mtime_ns
+        target = fh.fileno() if os.utime in os.supports_fd else fh.name
+        os.utime(target, ns=(time.time_ns(), mtime_ns))
     except OSError:
-        pass  # evicted meanwhile, or a file system that refuses: recency is a hint
+        pass  # a file system that refuses: recency is a hint
 
 
-def _cache_entries() -> list[tuple[float, int, str]]:
-    """(last use, size, path) of every cached body in CACHE_DIR."""
-    out = []
+def _build_index() -> None:
+    """Fill `_index` from CACHE_DIR.  Caller holds `_cache_lock`."""
+    global _index, _index_bytes
+    _index, _index_bytes = {}, 0
     try:
         scan = list(os.scandir(CACHE_DIR))
     except FileNotFoundError:
-        return out
+        return
     for entry in scan:
         if "." in entry.name:
             continue  # a `.type`, or a `.tmp<pid>` still being written
@@ -188,41 +220,76 @@ def _cache_entries() -> list[tuple[float, int, str]]:
             st = entry.stat()
         except FileNotFoundError:
             continue
-        out.append((st.st_atime, st.st_size, entry.path))
-    return out
+        _index[entry.path] = [st.st_atime, _footprint(st.st_size)]
+        _index_bytes += _footprint(st.st_size)
 
 
-def _cached(path: str, grew_by: int) -> None:
-    """Account for a body just written to `path`, `grew_by` bytes bigger than
-    what it replaced, and evict down to 90% of CACHE_MAX_BYTES if that puts the
-    cache over it.
+def _cached(path: str, size: int) -> None:
+    """Record a `size`-byte body just written to `path`, and if that puts the
+    cache over either cap, evict the least recently used entries until it is
+    under 90% of both.  `path` itself is never evicted: it is the newest entry,
+    and the caller is about to return its body.
 
-    The running total is counted from disk once, then kept up to date here; a
-    second process sharing the directory makes it drift, and each eviction
-    recounts.  `path` itself is never evicted: it is the newest entry, and the
-    caller is about to return its body."""
-    global _cache_bytes
+    Victims leave the index under the lock and are deleted after it, so other
+    requests are not held up by the deleting.  One that cannot be deleted (on
+    Windows, a file open elsewhere) goes back in the index, and the next one
+    in line is taken instead."""
+    global _index_bytes
     with _cache_lock:
-        if _cache_bytes is None:
-            _cache_bytes = sum(size for _, size, _ in _cache_entries())
+        if _index is None:
+            _build_index()  # finds `path` already there
         else:
-            _cache_bytes += grew_by
-        if _cache_bytes <= CACHE_MAX_BYTES:
+            old = _index.pop(path, None)
+            if old:
+                _index_bytes -= old[1]
+            _index[path] = [0.0, _footprint(size)]
+            _index_bytes += _footprint(size)
+        _index[path][0] = time.time()
+    stuck = {path}
+    while True:
+        with _cache_lock:
+            victims = _take_victims(stuck)
+        if not victims:
             return
-        entries = sorted(_cache_entries())
-        total = sum(size for _, size, _ in entries)
-        for _, size, victim in entries:
-            if total <= CACHE_MAX_BYTES * 0.9:
-                break
-            if victim == path:
+        failed = []
+        for victim, entry in victims:
+            try:
+                os.remove(victim)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                failed.append((victim, entry))
                 continue
-            for f in (victim, victim + ".type"):
-                try:
-                    os.remove(f)
-                except FileNotFoundError:
-                    pass
-            total -= size
-        _cache_bytes = total
+            try:
+                os.remove(victim + ".type")
+            except OSError:
+                pass
+        if not failed:
+            return
+        with _cache_lock:
+            for victim, entry in failed:
+                if victim not in _index:
+                    _index[victim] = entry
+                    _index_bytes += entry[1]
+                stuck.add(victim)
+
+
+def _take_victims(spare: set) -> list:
+    """If the cache is over either cap, take the least recently used entries
+    not in `spare` out of the index until it is under 90% of both, and return
+    them as (path, entry) pairs.  Caller holds `_cache_lock`."""
+    global _index_bytes
+    if _index_bytes <= CACHE_MAX_BYTES and len(_index) <= CACHE_MAX_ENTRIES:
+        return []
+    victims = []
+    for victim, entry in sorted(_index.items(), key=lambda kv: kv[1][0]):
+        if _index_bytes <= CACHE_MAX_BYTES * 0.9 and len(_index) <= CACHE_MAX_ENTRIES * 0.9:
+            break
+        if victim not in spare:
+            del _index[victim]
+            _index_bytes -= entry[1]
+            victims.append((victim, entry))
+    return victims
 
 
 class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
@@ -239,8 +306,15 @@ class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+@functools.lru_cache(maxsize=None)
+def _opener(allow) -> urllib.request.OpenerDirector:
+    """One opener per redirect rule (there are two), built once: building one
+    re-reads the proxy settings.  An opener is safe to share between threads."""
+    return urllib.request.build_opener(_CheckedRedirects(allow))
+
+
 def _urlopen(req: urllib.request.Request, timeout: float, allow):
-    return urllib.request.build_opener(_CheckedRedirects(allow)).open(req, timeout=timeout)
+    return _opener(allow).open(req, timeout=timeout)
 
 
 def fetch_remote(url: str, allow=url_allowed) -> tuple[bytes, str]:
@@ -278,22 +352,18 @@ def fetch(url: str, max_age: float | None = None, allow=url_allowed) -> tuple[by
     the read; then it is fetched as if it had never been there.
     """
     path = cache_path(url)
-    have, old_size = False, 0  # a usable cached copy; the size of the body file, usable or not
+    have = False  # a usable cached copy
     try:
         st = os.stat(path)
     except FileNotFoundError:
         st = None
     if st is not None:
-        old_size = st.st_size
         have = os.path.exists(path + ".type")
         if have and (max_age is None or time.time() - st.st_mtime < max_age):
             try:
-                hit = _read_cache(path)
+                return _read_cache(path)
             except FileNotFoundError:
-                have, old_size = False, 0
-            else:
-                _touch(path)
-                return hit
+                have = False
 
     try:
         body, ctype = fetch_remote(url, allow)
@@ -308,7 +378,7 @@ def fetch(url: str, max_age: float | None = None, allow=url_allowed) -> tuple[by
         raise
 
     _write_cache(path, body, ctype)
-    _cached(path, len(body) - old_size)
+    _cached(path, len(body))
     return body, ctype
 
 
@@ -372,14 +442,19 @@ TT_FEATURED = [
 ]
 
 
+def _on_tt_site(url: str) -> bool:
+    """Where a redirect from the gallery page may go: the gallery page is not a
+    proxied URL, so not on the allow-list, but it may stay on the site."""
+    return url.startswith(TT_INDEX)
+
+
 def build_pattern_index() -> tuple[bytes, str]:
     """Scrape the gallery for the list of seamless tiles."""
     try:
-        # Not a proxied URL, so not on the allow-list; a redirect may stay on the site.
-        body, _ = fetch(TT_INDEX, max_age=INDEX_TTL, allow=lambda u: u.startswith(TT_INDEX))
+        body, _ = fetch(TT_INDEX, max_age=INDEX_TTL, allow=_on_tt_site)
         html = body.decode("utf-8", "replace")
-        # Names the proxy will fetch, and only those (see _SEGMENT).
-        names = sorted(set(re.findall(r"patterns/([A-Za-z0-9_-][A-Za-z0-9._-]*\.png)", html)))
+        # Names the proxy will fetch, and only those: the same SEGMENT.
+        names = sorted(set(re.findall(r"patterns/(" + SEGMENT + r"\.png)", html)))
     except Exception as exc:  # offline: still expose the featured set
         sys.stderr.write("pattern index fetch failed: %r\n" % (exc,))
         names = []
@@ -432,6 +507,7 @@ def build_model_index() -> tuple[bytes, str]:
 
 class Handler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    _proxied = False  # this response carries a proxied body (set in do_GET)
 
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=ROOT, **kw)
@@ -442,7 +518,9 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
-        if self.path.startswith("/api/proxy"):
+        if self._proxied:
+            # A proxied body that arrived, and nothing else: an error cached
+            # for a day would outlive its cause by most of it.
             self.send_header("Cache-Control", "public, max-age=86400")
             for name, value in PROXY_HEADERS:
                 self.send_header(name, value)
@@ -464,6 +542,8 @@ class Handler(SimpleHTTPRequestHandler):
         self._send_bytes(code, json.dumps({"error": msg}).encode("utf-8"), "application/json")
 
     def do_GET(self):
+        # Per request: one handler serves every request on a keep-alive connection.
+        self._proxied = False
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
 
@@ -482,6 +562,7 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._error(exc.code, "upstream %s" % exc.code)
             except Exception as exc:
                 return self._error(502, "fetch failed: %r" % (exc,))
+            self._proxied = True
             return self._send_bytes(200, body, proxy_type(ctype))
 
         if route == "/api/patterns":
@@ -513,7 +594,8 @@ def main():
     url = "http://%s:%d/" % (args.host, args.port)
     print("animated stereogram -> %s" % url)
     print("  proxy fetches only: %s" % ", ".join(p + "..." for p in ALLOWED_PREFIXES))
-    print("  cache: %s (at most %d MB)" % (CACHE_DIR, CACHE_MAX_BYTES // (1024 * 1024)))
+    print("  cache: %s (at most %d MB, %d entries)"
+          % (CACHE_DIR, CACHE_MAX_BYTES // (1024 * 1024), CACHE_MAX_ENTRIES))
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:

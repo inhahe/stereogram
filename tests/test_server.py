@@ -153,7 +153,7 @@ class DiskCache(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
         self._swap("CACHE_DIR", tmp)
-        self._swap("_cache_bytes", None)
+        self._swap("_index", None)
         self.calls = []
 
     def _swap(self, name, value):
@@ -235,26 +235,52 @@ class DiskCache(unittest.TestCase):
             server.fetch(self.URL)
         self.assertFalse(os.path.exists(server.cache_path(self.URL)))
 
-    def test_an_entry_evicted_before_it_is_read_is_fetched_again(self):
+    def test_an_entry_missing_its_type_is_fetched_again(self):
         self.stub(b"one")
         server.fetch(self.URL)
         os.remove(server.cache_path(self.URL) + ".type")  # half-evicted
         self.stub(b"two")
         self.assertEqual(server.fetch(self.URL)[0], b"two")
 
+    def _vanish_on_read(self):
+        """Make the next cache read find its entry gone, as an eviction that
+        lands between the existence check and the read would."""
+        def gone(path):
+            raise FileNotFoundError(path)
+        self._swap("_read_cache", gone)
+
+    def test_a_hit_evicted_before_it_is_read_is_fetched_again(self):
+        self.stub(b"one")
+        server.fetch(self.URL)
+        self._vanish_on_read()
+        self.stub(b"two")
+        self.assertEqual(server.fetch(self.URL)[0], b"two")
+
+    def test_a_stale_copy_evicted_before_the_fallback_raises_the_network_error(self):
+        self.stub(b"cached")
+        server.fetch(self.URL, max_age=1)
+        self._backdate(self.URL, 7200)
+        self._vanish_on_read()
+        self.stub(exc=urllib.error.URLError("down"))
+        with self.assertRaises(urllib.error.URLError):
+            server.fetch(self.URL, max_age=1)
+
 
 class CacheCap(unittest.TestCase):
     """
-    The cache had no bound: every proxied body was kept forever, so a stranger
-    asking for the terrain tile by tile -- a billion of them at full zoom --
-    could fill the disk.  Now it is capped, and the least recently *used*
-    entries go first.
+    The cache stays under CACHE_MAX_BYTES of disk and CACHE_MAX_ENTRIES
+    entries, and the least recently *used* entries go first.  Each 300-byte
+    body here takes two 4 KiB blocks (body and `.type`), and the byte cap
+    holds three and a half of those.
     """
+
+    ENTRY = 2 * 4096
 
     def setUp(self):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for name, value in (("CACHE_DIR", tmp), ("_cache_bytes", None), ("CACHE_MAX_BYTES", 1000)):
+        for name, value in (("CACHE_DIR", tmp), ("_index", None),
+                            ("CACHE_MAX_BYTES", 7 * 4096), ("CACHE_MAX_ENTRIES", 1000)):
             old = getattr(server, name)
             self.addCleanup(setattr, server, name, old)
             setattr(server, name, value)
@@ -270,8 +296,7 @@ class CacheCap(unittest.TestCase):
 
     def use(self, name):
         self.clock += 1
-        path = server.cache_path("http://x/" + name)
-        os.utime(path, (self.clock, os.stat(path).st_mtime))
+        server._index[server.cache_path("http://x/" + name)][0] = self.clock
 
     def present(self):
         return {n for n in "abcdefgh" if os.path.exists(server.cache_path("http://x/" + n))}
@@ -279,15 +304,29 @@ class CacheCap(unittest.TestCase):
     def test_the_cache_stays_under_its_cap(self):
         for n in "abcdefgh":
             self.put(n)
-        sizes = sum(os.path.getsize(os.path.join(server.CACHE_DIR, f))
-                    for f in os.listdir(server.CACHE_DIR) if "." not in f)
-        self.assertLessEqual(sizes, server.CACHE_MAX_BYTES)
+            on_disk = sum(server._footprint(os.path.getsize(os.path.join(server.CACHE_DIR, f)))
+                          for f in os.listdir(server.CACHE_DIR) if "." not in f)
+            self.assertLessEqual(on_disk, server.CACHE_MAX_BYTES)
+
+    def test_a_footprint_is_whole_blocks_plus_one_for_the_type(self):
+        self.assertEqual(server._footprint(0), 4096)
+        self.assertEqual(server._footprint(300), 2 * 4096)
+        self.assertEqual(server._footprint(4096), 2 * 4096)
+        self.assertEqual(server._footprint(4097), 3 * 4096)
+
+    def test_the_entry_count_is_capped_too(self):
+        server.CACHE_MAX_BYTES = 10 ** 9
+        server.CACHE_MAX_ENTRIES = 3
+        for n in "abcdefgh":
+            self.put(n)
+            self.assertLessEqual(len(self.present()), 3)
+        self.assertIn("h", self.present())
 
     def test_the_least_recently_used_go_first(self):
         for n in "abc":
-            self.put(n)             # 900 bytes: under the cap
+            self.put(n)             # three entries: under the cap
         self.use("a")               # a is now the most recently used
-        self.put("d")               # 1200 > 1000: evict to 900 at most
+        self.put("d")               # four: over, so back to three
         self.assertEqual(self.present(), {"a", "c", "d"})
 
     def test_a_hit_counts_as_a_use(self):
@@ -298,26 +337,54 @@ class CacheCap(unittest.TestCase):
         self.assertIn("a", self.present())
         self.assertNotIn("b", self.present())
 
-    # The test above passes on a file system that updates access times on its
-    # own when a file is read (NTFS, Linux under relatime) -- recorded or not.
-    # drvfs, where the deployed cache lives, cannot be relied on to, so these
-    # two pin down the recording itself.
     def test_touch_moves_the_last_use_and_not_the_age(self):
+        # The access time is what carries recency across a restart, and file
+        # systems do not reliably keep it themselves -- drvfs, where the
+        # deployed cache lives, included.
         self.put("a")
         path = server.cache_path("http://x/a")
         os.utime(path, (1000, 2000))
-        server._touch(path)
+        with open(path, "rb") as fh:
+            server._touch(fh)
         self.assertGreater(os.stat(path).st_atime, time.time() - 60)
         self.assertEqual(os.stat(path).st_mtime, 2000)
 
-    def test_a_hit_records_a_use(self):
+    def test_a_hit_records_a_use_on_disk(self):
         self.put("a")
         touched = []
         old = server._touch
         self.addCleanup(setattr, server, "_touch", old)
-        server._touch = touched.append
+        server._touch = lambda fh: touched.append(fh.name)
         server.fetch("http://x/a")
         self.assertEqual(touched, [server.cache_path("http://x/a")])
+
+    def test_recency_survives_a_restart(self):
+        for n in "abc":
+            self.put(n)
+        server.fetch("http://x/a")  # a hit: a is the most recently used, on disk too
+        server._index = None        # a fresh process: the index is rebuilt from disk
+        self.put("d")
+        self.assertIn("a", self.present())
+
+    def test_an_entry_that_cannot_be_deleted_stays_counted(self):
+        # On Windows a file open elsewhere cannot be deleted.  That must cost
+        # neither the request that triggered the eviction nor the accounting.
+        for n in "abc":
+            self.put(n)
+        stuck = server.cache_path("http://x/a")
+        real_remove = os.remove
+
+        def remove(p):
+            if p == stuck:
+                raise PermissionError(13, "in use", p)
+            real_remove(p)
+
+        os.remove = remove
+        self.addCleanup(setattr, os, "remove", real_remove)
+        self.put("d")               # tries a first, cannot, so takes b instead
+        self.assertIn(stuck, server._index)
+        self.assertEqual(server._index_bytes, sum(e[1] for e in server._index.values()))
+        self.assertEqual(self.present(), {"a", "c", "d"})
 
     def test_a_hit_keeps_the_age_an_index_expires_by(self):
         # Recency lives in the access time because the modification time is
@@ -450,6 +517,8 @@ class ProxyEndpoint(unittest.TestCase):
                 return r.status, r.read()
         except urllib.error.HTTPError as exc:
             with exc:  # else the unclosed handle shows up as a ResourceWarning
+                if headers is not None:
+                    headers.update({k.lower(): v for k, v in exc.headers.items()})
                 return exc.code, exc.read()
 
     def proxy(self, url, headers=None):
@@ -479,7 +548,7 @@ class ProxyEndpoint(unittest.TestCase):
         # HTML: in this site's origin its script would run.
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        for name, value in (("CACHE_DIR", tmp), ("_cache_bytes", None),
+        for name, value in (("CACHE_DIR", tmp), ("_index", None),
                             ("fetch_remote", lambda url, allow=None: (b"<script>", "text/html"))):
             old = getattr(server, name)
             self.addCleanup(setattr, server, name, old)
@@ -490,6 +559,16 @@ class ProxyEndpoint(unittest.TestCase):
         self.assertEqual(headers["content-type"], "application/octet-stream")
         self.assertEqual(headers["x-content-type-options"], "nosniff")
         self.assertIn("sandbox", headers["content-security-policy"])
+        self.assertIn("max-age=86400", headers["cache-control"])
+
+    def test_a_proxy_error_is_not_cacheable(self):
+        # A refusal or an upstream failure cached for a day would keep a tile
+        # broken long after its cause had passed.
+        headers = {}
+        code, _ = self.proxy("https://example.com/x.png", headers)
+        self.assertEqual(code, 403)
+        self.assertEqual(headers["cache-control"], "no-cache")
+
 
     def test_localhost_is_refused(self):
         # An open relay onto loopback would expose anything else bound locally.
@@ -541,6 +620,32 @@ class ProxyEndpoint(unittest.TestCase):
         code, _ = self.get("/%252e%252e%252fserver.py")
         self.assertNotEqual(code, 200)
 
+
+class PatternIndex(unittest.TestCase):
+    def test_every_scraped_name_is_one_the_proxy_will_fetch(self):
+        # The gallery page is scraped; a name the proxy then refused would show
+        # up in the app only as a 403 in the network panel.
+        html = ('<a href="/patterns/good-one.png"> <a href="patterns/.hidden.png">'
+                '<a href="patterns/x%20y.png"> <a href="patterns/a_b.c.png">').encode()
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name, value in (("CACHE_DIR", tmp), ("_index", None),
+                            ("fetch_remote", lambda url, allow=None: (html, "text/html"))):
+            old = getattr(server, name)
+            self.addCleanup(setattr, server, name, old)
+            setattr(server, name, value)
+        names = json.loads(server.build_pattern_index()[0])["all"]
+        self.assertIn("good-one.png", names)
+        self.assertIn("a_b.c.png", names)
+        for n in names:
+            self.assertTrue(server.url_allowed(server.TT_PATTERNS + n), n)
+
+
+class Openers(unittest.TestCase):
+    def test_one_opener_per_redirect_rule(self):
+        # Building one re-reads the proxy settings; there are only two rules.
+        self.assertIs(server._opener(server.url_allowed), server._opener(server.url_allowed))
+        self.assertIsNot(server._opener(server.url_allowed), server._opener(server._on_tt_site))
 
 class StaticAllowList(unittest.TestCase):
     """path_allowed() on its own, including inputs a client cannot easily send."""

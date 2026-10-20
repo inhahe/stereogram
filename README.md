@@ -108,13 +108,15 @@ because that is what a browser tries first for an address typed without a
 scheme. Opening the port in any firewall or router in front of the box is up to
 you.
 
-The mode is remembered: run the installer again without `PUBLIC_NAME` and it
-stays public; `--local` takes it back to loopback. Switching either way moves
-the port between addresses, which nginx can do only on a restart, not a
-reload — and a restart drops every site's connections for a moment — so a
-switch also needs `--restart`; without it the installer refuses before
-changing anything. And every reload is checked to have taken: if nginx keeps
-running its old config, the previous site file is put back to match.
+What is installed is remembered — the mode and both ports: run the installer
+again without `PUBLIC_NAME` and it stays public, without `PORT` and it keeps
+its port; `--local` takes it back to loopback. Switching either way moves the
+port between addresses, which nginx can do only on a restart, not a reload —
+and a restart drops every site's connections for a moment — so a switch also
+needs `--restart` (which restarts nginx instead of reloading it); without it
+the installer refuses before changing anything. Every reload is watched for its
+outcome: if nginx logs that it failed and keeps its old config, the previous
+unit and site are put back to match.
 
 Afterwards, `bash deploy/verify.sh` checks the result over HTTP — that the app
 is served, that `server.py`, the docs, the tests and the `.venv` are *not*, that
@@ -197,8 +199,9 @@ patterns), with nothing but plain path segments after them — no query string,
 no percent-encoding, no `..` — and follows a redirect only to a URL that passes
 the same test. It caps a response at 32 MB, serves it only as an image or model
 type (with `nosniff`), and caches it in `.cache/` — permanently for assets,
-hourly for the scraped tile index — up to 512 MB in all
-(`STEREO_CACHE_MAX_MB`), past which the least recently used entries go.
+hourly for the scraped tile index — up to 512 MB of disk and 20 000 entries
+(`STEREO_CACHE_MAX_MB`, `STEREO_CACHE_MAX_ENTRIES`), past which the least
+recently used entries go.
 
 ## Layout
 

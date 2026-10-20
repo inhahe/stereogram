@@ -200,16 +200,27 @@ images, `model/gltf-binary`, `application/octet-stream`), with `nosniff` and a
 CSP `sandbox`: served as `text/html` or `image/svg+xml` in this site's origin, a
 body's script would run as the site's own.
 
-The disk cache is capped (`CACHE_MAX_BYTES`, 512 MB unless `STEREO_CACHE_MAX_MB`
-says otherwise), because the terrain alone is a billion tiles at full zoom.
-Past the cap, the least recently *used* entries go until it is back under 90%.
-Recency is the body file's access time, set by hand on every hit, because the
-modification time is what `max_age` reads (bumping it would keep an index
-"fresh" for as long as anyone asked for it), and the file system's own access
-times are often not kept — on drvfs, where the deployed cache lives, not
-reliably. A running total is counted from disk once and kept up to date; each
-eviction recounts, which also corrects drift from a second process sharing the
-directory.
+The disk cache is capped twice, because the terrain alone is a billion tiles at
+full zoom: by the disk it takes (`CACHE_MAX_BYTES`, 512 MB unless
+`STEREO_CACHE_MAX_MB` says otherwise) and by its number of entries
+(`CACHE_MAX_ENTRIES`, 20 000). Disk is counted as whole 4 KiB blocks, plus one
+for each entry's `.type` — a few-hundred-byte tile takes two blocks, so counting
+bytes would let tiny bodies take many times the cap — and the entry count bounds
+the directory each startup scans. Past either cap, the least recently *used*
+entries go until it is under 90% of both.
+
+Recency lives in memory (`_index`), built from one scan of the directory the
+first time anything is written and kept up to date by every write, hit and
+eviction, so evicting never rescans — on drvfs, where the deployed cache lives,
+each stat is a round trip. Victims leave the index under the lock and are
+deleted after it, so a big eviction holds up only the request that triggered
+it; one Windows will not delete (open elsewhere) goes back in the index and the
+next in line goes instead. To survive a restart, recency is also written to
+each body file's access time on every hit, through the open file where the
+platform allows (so a refresh that replaced the file meanwhile cannot get the
+old file's time). Not the modification time, which is what `max_age` reads:
+bumping it would keep an index "fresh" for as long as anyone asked for it. A
+second process sharing the directory is not seen until this one restarts.
 
 ### What is served, and what is merely present
 
@@ -262,10 +273,11 @@ The site has two modes, and the template holds both: lines marked
 `# local-only` (loopback, the default) and lines commented `#public ` (every
 interface, TLS with the Let's Encrypt certificate certbot files as
 `CERT_NAME` — normally `PUBLIC_NAME` itself — and `error_page 497` turning plain
-HTTP on the TLS port into a redirect). The installer keeps one set. The mode is
-read back from the installed site, so a plain rerun keeps it — a rerun that
-quietly made a public install local again would take the site off the net —
-and only `PUBLIC_NAME` or `--local` changes it.
+HTTP on the TLS port into a redirect). The installer keeps one set. The mode
+and both ports are read back from the installed site, so a plain rerun keeps
+them — a rerun that quietly made a public install local again, or moved it off
+the port the router forwards, would take the site off the net — and only
+`PUBLIC_NAME`, `--local`, `PORT` or `API_PORT` changes them.
 
 Four decisions in it are worth stating, because each is a failure that has a
 misleading symptom:
@@ -290,13 +302,17 @@ misleading symptom:
   succeeds anyway. A switch between local and public always does this, since a
   port cannot move from `127.0.0.1` to every interface while the old socket
   holds it; so a switch is recognised before anything is written, by comparing
-  the installed site's `listen` with the new one, and done by a restart only
-  when `--restart` says so (a restart drops every site's connections). Any
-  other reload is checked by its trace: one that took leaves a worker process
-  that was not there before, one that failed leaves the old workers alone. If
-  none appears, the previous site file goes back, so the file and the running
-  config agree, and the next reload — certbot's, say — is not the one that
-  trips over it.
+  the installed site's `listen` with the new one, and refused without
+  `--restart`, which restarts nginx instead of reloading it (a restart drops
+  every site's connections, so it is never done unasked). Any other reload is
+  watched for its outcome: one that took starts a worker that was not there
+  before, one that failed logs an `[emerg]`. On a failure the previous unit
+  and site go back — the unit too, because the old site points at its API
+  port — so the files and the running config agree, and the next reload
+  (certbot's, say) is not the one that trips over them. Neither outcome within
+  30 s (a slow re-parse), or no workers to watch, is reported rather than
+  rolled back, since the reload may yet take. And `--restart` is also the way
+  out if nginx's sockets ever disagree with its files.
 
 `deploy/verify.sh` is the counterpart: it asks the *running* install the
 questions the config is supposed to answer. Reading a config is not evidence —

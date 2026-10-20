@@ -21,13 +21,19 @@
 
 set -uo pipefail
 
+# Whatever is not given is read from the installed site, as install.sh does.
+SITE_FILE=/etc/nginx/sites-available/stereogram
+if [ -r "$SITE_FILE" ]; then
+    : "${PORT:=$(sed -n 's/^[[:space:]]*listen[[:space:]]\{1,\}\([^;]*\);.*/\1/p' "$SITE_FILE" |
+                 awk 'NR == 1 { a = $1; sub(/^.*:/, "", a); print a }')}"
+    : "${API_PORT:=$(sed -n 's|^[[:space:]]*proxy_pass[[:space:]]\{1,\}http://127\.0\.0\.1:\([0-9]\{1,\}\);.*|\1|p' "$SITE_FILE" |
+                     awk 'NR == 1')}"
+    if [ -z "${PUBLIC_NAME:-}" ] && grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$SITE_FILE"; then
+        PUBLIC_NAME="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$SITE_FILE" | awk 'NR == 1')"
+    fi
+fi
 PORT="${PORT:-8080}"
 API_PORT="${API_PORT:-8000}"
-SITE_FILE=/etc/nginx/sites-available/stereogram
-if [ -z "${PUBLIC_NAME:-}" ] && [ -r "$SITE_FILE" ] &&
-   grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$SITE_FILE"; then
-    PUBLIC_NAME="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$SITE_FILE" | awk 'NR == 1')"
-fi
 PUBLIC_NAME="${PUBLIC_NAME:-}"
 A="http://127.0.0.1:$API_PORT"
 if [ -n "$PUBLIC_NAME" ]; then

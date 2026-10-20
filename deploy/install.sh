@@ -13,13 +13,17 @@
 # must already be on the box, in /etc/letsencrypt/live/$CERT_NAME/ (CERT_NAME:
 # certbot's name for it, which is PUBLIC_NAME unless you say otherwise).
 # Opening the port in any firewall or router in front of the box is up to you.
-# The mode is remembered: run again without PUBLIC_NAME and it stays public;
+#
+# What is installed is remembered -- the mode and both ports: run again
+# without PUBLIC_NAME and it stays public, without PORT and it keeps its port.
 # --local takes it back to loopback.
 #
 # It is idempotent -- running it again just rewrites both files and reloads.
-# Switching between local and public moves nginx's port between addresses,
-# which a reload cannot do, so that needs --restart as well: a restart drops
-# every site's connections for a moment, and this never does that unasked.
+# --restart restarts nginx instead, which a switch between local and public
+# needs (a reload cannot move a port between loopback and every interface):
+# a restart drops every site's connections for a moment, so it is never done
+# unasked.  It is also the way out if nginx's sockets ever disagree with its
+# files.
 #
 # The one rule this script exists to enforce: *never* leave a file in
 # sites-enabled that nginx cannot parse, or that nginx is not running.  A
@@ -32,8 +36,8 @@
 
 set -euo pipefail
 
-PORT="${PORT:-8080}"              # nginx, the address you actually open
-API_PORT="${API_PORT:-8000}"      # uvicorn, loopback only, behind nginx
+PORT="${PORT:-}"                  # nginx, the address you open; default: as installed, else 8080
+API_PORT="${API_PORT:-}"          # uvicorn, loopback only; default: as installed, else 8000
 PUBLIC_NAME="${PUBLIC_NAME:-}"    # set: public, under this name
 CERT_NAME="${CERT_NAME:-}"        # certbot's name for its certificate; default PUBLIC_NAME
 UNIT=stereogram
@@ -100,11 +104,20 @@ site_public() {  # <site file> -> "<server name> <cert name>" if it is a public 
     if [ -n "$name" ] && [ -n "$cert" ]; then printf '%s %s\n' "$name" "$cert"; fi
 }
 
-OLD_LISTEN="" OLD_PUBLIC=""
+site_api_port() {  # <site file> -> the port its /api/ is proxied to
+    sed -n 's|^[[:space:]]*proxy_pass[[:space:]]\{1,\}http://127\.0\.0\.1:\([0-9]\{1,\}\);.*|\1|p' "$1" |
+        awk 'NR == 1'
+}
+
+OLD_LISTEN="" OLD_PUBLIC="" old_class="" old_port="" old_api=""
 if [ -f "$SITE_FILE" ]; then
     OLD_LISTEN="$(site_listen "$SITE_FILE")"
     OLD_PUBLIC="$(site_public "$SITE_FILE")"
+    old_api="$(site_api_port "$SITE_FILE")"
+    [ -z "$OLD_LISTEN" ] || read -r old_class old_port <<<"$OLD_LISTEN"
 fi
+PORT="${PORT:-${old_port:-8080}}"
+API_PORT="${API_PORT:-${old_api:-8000}}"
 
 [ -z "$LOCAL" ] || [ -z "$PUBLIC_NAME" ] || die "--local and PUBLIC_NAME=$PUBLIC_NAME contradict each other"
 if [ -z "$LOCAL" ] && [ -z "$PUBLIC_NAME" ] && [ -n "$OLD_PUBLIC" ]; then
@@ -116,14 +129,19 @@ fi
 CERT_NAME="${CERT_NAME:-$PUBLIC_NAME}"
 
 if [ -n "$PUBLIC_NAME" ]; then
-    for v in PUBLIC_NAME CERT_NAME; do
-        case "${!v}" in
-            # Letters, digits, hyphens and dots; no empty label, and no label
-            # that starts or ends with a hyphen.
-            *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)
-                die "$v is not a host name: ${!v}";;
-        esac
-    done
+    case "$PUBLIC_NAME" in
+        # Letters, digits, hyphens and dots; no empty label, and no label that
+        # starts or ends with a hyphen.
+        *[!A-Za-z0-9.-]*|.*|*.|*..*|-*|*-|*.-*|*-.*)
+            die "PUBLIC_NAME is not a host name: $PUBLIC_NAME";;
+    esac
+    case "$CERT_NAME" in
+        # certbot's name for a certificate is a directory name, not a host
+        # name (`--cert-name my_cert`): only what is safe in a path and in
+        # nginx's and sed's syntax is required of it.
+        *[!A-Za-z0-9._-]*|.*)
+            die "CERT_NAME is not a name certbot gives a certificate: $CERT_NAME";;
+    esac
     # nginx -t would catch a missing certificate too, but only after the site
     # is written, and its message names a file rather than the cause.
     for f in fullchain.pem privkey.pem; do
@@ -136,9 +154,12 @@ CERT_NAME=<certbot's name for one that covers $PUBLIC_NAME> (certbot certificate
     # installer does one, and so does a hook; without either, nginx goes on
     # serving the old certificate until it expires.
     renewal="/etc/letsencrypt/renewal/$CERT_NAME.conf"
-    if [ -r "$renewal" ] &&
-       ! grep -Eq '^[[:space:]]*(installer[[:space:]]*=[[:space:]]*nginx|(renew|deploy|post)_hook[[:space:]]*=)' "$renewal" &&
-       [ -z "$(ls -A /etc/letsencrypt/renewal-hooks/deploy /etc/letsencrypt/renewal-hooks/post 2>/dev/null)" ]; then
+    hooks=""  # a hook script in either directory that certbot runs after every renewal
+    for d in /etc/letsencrypt/renewal-hooks/deploy /etc/letsencrypt/renewal-hooks/post; do
+        [ -z "$(find "$d" -mindepth 1 -print -quit 2>/dev/null)" ] || hooks=1
+    done
+    if [ -r "$renewal" ] && [ -z "$hooks" ] &&
+       ! grep -Eq '^[[:space:]]*(installer[[:space:]]*=[[:space:]]*nginx|(renew|deploy|post)_hook[[:space:]]*=)' "$renewal"; then
         say "WARNING: nothing reloads nginx when certbot renews $CERT_NAME, so it would go on"
         say "serving the old certificate until that expired.  To add a reload:"
         say "  certbot reconfigure --cert-name $CERT_NAME --deploy-hook 'systemctl reload nginx'"
@@ -154,16 +175,12 @@ fi
 
 # Decided before anything is written or stopped: a switch that would need a
 # restart either has --restart, or changes nothing at all.
-NEEDS_RESTART=""
-if [ -n "$OLD_LISTEN" ]; then
-    read -r old_class old_port <<<"$OLD_LISTEN"
-    if [ "$old_class" != "$NEW_CLASS" ] && [ "$old_port" = "$PORT" ]; then
-        [ -n "$RESTART" ] || die "the installed site listens on port $PORT on $old_class addresses,
+if [ -z "$RESTART" ] && [ -n "$old_class" ] && [ "$old_class" != "$NEW_CLASS" ] &&
+   [ "$old_port" = "$PORT" ]; then
+    die "the installed site listens on port $PORT on $old_class addresses,
 and this would make it $NEW_CLASS.  nginx cannot move a port between loopback and
 every interface on a reload, only on a restart, which drops every site's
 connections for a moment.  Run me again with --restart to do that."
-        NEEDS_RESTART=1
-    fi
 fi
 
 # ---------------------------------------------------------------- preflight --
@@ -269,6 +286,38 @@ fill() {  # fill <template> [sed arguments...]: the template, placeholders fille
         -e "s|@CERT_NAME@|$CERT_NAME|g" "$template"
 }
 
+# Keep whatever was installed, so a site nginx rejects, or does not take, can
+# be put back -- together with the unit, whose API port the old site points
+# at -- rather than left for the next reload to trip over.
+UNIT_BACKUP="" BACKUP=""
+if [ -f "$UNIT_FILE" ]; then
+    UNIT_BACKUP="$(mktemp)"
+    cp -p "$UNIT_FILE" "$UNIT_BACKUP"
+fi
+if [ -f "$SITE_FILE" ]; then
+    BACKUP="$(mktemp)"
+    cp -p "$SITE_FILE" "$BACKUP"
+fi
+
+restore_previous() {  # put the previous unit and site back (or remove our site if there was none)
+    if [ -n "$UNIT_BACKUP" ]; then
+        cp -p "$UNIT_BACKUP" "$UNIT_FILE"
+        rm -f "$UNIT_BACKUP"
+        systemctl daemon-reload
+        systemctl restart "$UNIT" || say "WARNING: the previous $UNIT unit would not start either."
+    fi
+    if [ -n "$BACKUP" ]; then
+        cp -p "$BACKUP" "$SITE_FILE"
+        rm -f "$BACKUP"
+    else
+        rm -f "$SITE_LINK" "$SITE_FILE"
+    fi
+    nginx -t >/dev/null 2>&1 ||
+        say "WARNING: nginx -t still fails after the rollback; something else is broken."
+}
+
+roll_back() { restore_previous; die "$1"; }
+
 step "installing $UNIT_FILE"
 fill "$HERE/$UNIT.service" > "$UNIT_FILE"
 chmod 644 "$UNIT_FILE"
@@ -292,27 +341,6 @@ say "$UNIT is running on 127.0.0.1:$API_PORT"
 
 step "installing $SITE_FILE"
 
-# Keep whatever was there, so a site nginx rejects, or does not take, can be
-# put back rather than left for the next reload to trip over.
-BACKUP=""
-if [ -f "$SITE_FILE" ]; then
-    BACKUP="$(mktemp)"
-    cp -p "$SITE_FILE" "$BACKUP"
-fi
-
-restore_site() {  # put the previous site back, or remove ours if there was none
-    if [ -n "$BACKUP" ]; then
-        cp -p "$BACKUP" "$SITE_FILE"
-        rm -f "$BACKUP"
-    else
-        rm -f "$SITE_LINK" "$SITE_FILE"
-    fi
-    nginx -t >/dev/null 2>&1 ||
-        say "WARNING: nginx -t still fails after the rollback; something else is broken."
-}
-
-roll_back() { restore_site; die "$1"; }
-
 fill "$HERE/nginx.conf" "${SITE_MODE[@]}" > "$SITE_FILE"
 chmod 644 "$SITE_FILE"
 ln -sfn "$SITE_FILE" "$SITE_LINK"
@@ -330,14 +358,16 @@ nginx_workers() {  # -> the PIDs of nginx's worker processes, sorted
     pgrep -P "$master" 2>/dev/null | LC_ALL=C sort || true
 }
 
+ERROR_LOG=/var/log/nginx/error.log
+
 if ! systemctl is-active --quiet nginx; then
     # Nothing running, so nothing to drop.
     systemctl start nginx || roll_back "nginx would not start with the new site (journalctl -u nginx)"
-elif [ -n "$NEEDS_RESTART" ]; then
-    say "restarting nginx: the port moves between loopback and every interface"
+elif [ -n "$RESTART" ]; then
+    say "restarting nginx, as asked (--restart)"
     if ! systemctl restart nginx; then
         say "nginx would not start with the new site.  Rolling back."
-        restore_site
+        restore_previous
         systemctl start nginx || say "WARNING: nginx would not start with the previous site either."
         die "see journalctl -u nginx"
     fi
@@ -345,27 +375,42 @@ else
     # Reload, never restart: restart drops every connection nginx is serving,
     # and on this kind of box that may include something that matters.  But
     # `systemctl reload` succeeds even when nginx rejects the new config (it
-    # could not bind a socket, say) and goes on running the old one -- so look
-    # for what a reload that took leaves behind: a worker that was not there.
+    # could not bind a socket, say) and goes on running the old one.  So watch
+    # for the outcome: a reload that took starts a worker that was not there
+    # before; one that failed writes an [emerg] to the error log.  Neither
+    # within 30 s (a slow re-parse, a resolver that is not answering) is
+    # reported, not rolled back -- the reload may yet take.
     before="$(nginx_workers)"
+    log_from=$(( $(stat -c %s "$ERROR_LOG" 2>/dev/null || echo 0) + 1 ))
     systemctl reload nginx || roll_back "systemctl reload nginx failed (journalctl -u nginx)"
-    if command -v pgrep >/dev/null; then
-        took=""
-        for _ in $(seq 50); do
+    if ! command -v pgrep >/dev/null || [ -z "$before" ]; then
+        say "(I cannot see nginx's workers, so I cannot check that the reload took)"
+    else
+        outcome=""
+        for _ in $(seq 300); do
             if [ -n "$(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(nginx_workers) | grep .)" ]; then
-                took=1
+                outcome=took
+                break
+            fi
+            if grep -q '\[emerg\]' < <(tail -c "+$log_from" "$ERROR_LOG" 2>/dev/null); then
+                outcome=failed
                 break
             fi
             sleep 0.1
         done
-        [ -n "$took" ] || roll_back "nginx did not take the new site: its reload failed (the reason
-is at the end of /var/log/nginx/error.log), so it is still running the previous
-config -- and the previous site file is back to match."
-    else
-        say "(no pgrep, so I cannot check that the reload took)"
+        case "$outcome" in
+            took) ;;
+            failed) roll_back "nginx did not take the new site: its reload failed, so it is still
+running the previous config -- and the previous files are back to match.  Its
+reason, from $ERROR_LOG:
+$(tail -c "+$log_from" "$ERROR_LOG" | grep '\[emerg\]' | tail -n 3)
+If nginx's sockets disagree with its files, run me again with --restart." ;;
+            *) say "WARNING: in 30 s nginx neither started new workers nor logged an error;"
+               say "the reload may still be under way.  Check $ERROR_LOG." ;;
+        esac
     fi
 fi
-[ -z "$BACKUP" ] || rm -f "$BACKUP"
+rm -f "$BACKUP" "$UNIT_BACKUP"
 
 # ------------------------------------------------------------------- done  --
 

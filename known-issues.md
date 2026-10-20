@@ -1,7 +1,7 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-46 server tests, 30 end-to-end checks, 31 post-install checks (32 for a public
+55 server tests, 30 end-to-end checks, 31 post-install checks (32 for a public
 install) — all passing.**
 Nothing below is a known failure; these are limitations and debts.
 
@@ -116,22 +116,25 @@ The script has now been run for real, on a box already serving three unrelated
 sites: the unit came up (`NRestarts=0`), the site installed, nginx reloaded
 without disturbing anything else, and `deploy/verify.sh` passes 27/27 against
 the result. So the main path is not theoretical. The public mode has been run
-for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28), and a plain rerun
-of it kept the public mode, reloaded, and saw the new worker that shows the
-reload took. Some refusals have run as well, each before anything is touched:
-a `PUBLIC_NAME` that is not a host name, one with no certificate on the box,
-`PUBLIC_NAME` together with `--local`, and a switch to local without
-`--restart`. (The very first public install, before the switch check existed,
-showed why it is needed: nginx kept its loopback socket and the old config,
-and `systemctl reload` reported success.)
+for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28 then, 32/32 now),
+and a plain rerun of it kept the public mode and both ports, reloaded, and saw
+the new worker that shows the reload took. Some refusals have run as well, each
+before anything is touched: a `PUBLIC_NAME` that is not a host name, one with
+no certificate on the box, a `CERT_NAME` with a `/` in it, `PUBLIC_NAME`
+together with `--local`, and a switch to local without `--restart`. The
+renewal-reload warning's test was run against simulated setups (no installer
+and empty hook directories warns; a hook script or `installer = nginx` does
+not), since this box's certificates all reload. (The very first public
+install, before the switch check existed, showed why it is needed: nginx kept
+its loopback socket and the old config, and `systemctl reload` reported
+success.)
 
 Its other *failure* paths still have not executed:
 
-- the rollback when `nginx -t` rejects the site (restore the old
+- the rollback when `nginx -t` rejects the site (restore the old unit and
   `sites-available` file, or remove the pair, and reload nothing);
-- the rollback when a reload does not take (no new worker appears), and a
-  switch with `--restart`, including its rollback if nginx will not start;
-- the warning when nothing reloads nginx after a certificate renewal;
+- the rollback when a reload logs an `[emerg]`, the 30-second "cannot tell"
+  report, and `--restart`, including its rollback if nginx will not start;
 - the two port-collision refusals;
 - the `www-data`-cannot-read-the-project check, which is the one most likely to
   be wrong, since it turns on `sudo -u` semantics and on which user nginx
