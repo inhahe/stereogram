@@ -212,6 +212,7 @@ deploy/nginx.conf  nginx site: static from disk, /api/ to uvicorn
 deploy/stereogram.service   systemd unit for the uvicorn half
 deploy/install.sh  fills both templates in and installs them
 deploy/verify.sh   smoke-tests a running install over HTTP
+deploy/site.sh     reads an installed site back, for both scripts
 index.html
 css/styles.css
 js/sirds.js        the engine — no DOM, no imports, runs under Node

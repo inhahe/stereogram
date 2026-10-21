@@ -103,7 +103,8 @@ deploy/
   nginx.conf         nginx site: static from disk, /api/ reverse-proxied
   stereogram.service systemd unit for the uvicorn half
   install.sh         fills both templates in and installs them, validating first
-  verify.sh          27 HTTP checks against a running install (read-only)
+  verify.sh          31 HTTP checks against a running install, 32 if public (read-only)
+  site.sh            readers of an installed site file, sourced by both
 index.html           single page; importmap pins three.js 0.180.0
 css/styles.css       dark theme; #view uses image-rendering: pixelated
 js/
@@ -209,13 +210,20 @@ bytes would let tiny bodies take many times the cap — and the entry count boun
 the directory each startup scans. Past either cap, the least recently *used*
 entries go until it is under 90% of both.
 
-Recency lives in memory (`_index`), built from one scan of the directory the
-first time anything is written and kept up to date by every write, hit and
-eviction, so evicting never rescans — on drvfs, where the deployed cache lives,
-each stat is a round trip. Victims leave the index under the lock and are
-deleted after it, so a big eviction holds up only the request that triggered
-it; one Windows will not delete (open elsewhere) goes back in the index and the
-next in line goes instead. To survive a restart, recency is also written to
+Recency lives in memory (`_index`), built from one scan of the directory and
+kept up to date by every write, hit and eviction, so evicting never rescans —
+on drvfs, where the deployed cache lives, each stat is a round trip. The scan
+starts in the background when either front end starts (or at the first write,
+if that comes sooner) and runs without the lock, so no request waits on it; it
+also sweeps up what no entry accounts for and so nothing would ever evict — a
+`.type` whose body is gone, a `.tmp` a crash left. Victims leave the index under
+the lock and are deleted after it, so a big eviction holds up only the request
+that triggered it. Each is checked again just before its files go, in case a
+request fetched it anew meanwhile, and its `.type` goes first, so a deletion cut
+short leaves an entry that is refetched, never one served half-way; one Windows
+will not delete (open elsewhere) goes back in the index and the next in line
+goes instead. The bookkeeping never fails a request: the body is already in
+hand by then. To survive a restart, recency is also written to
 each body file's access time on every hit, through the open file where the
 platform allows (so a refresh that replaced the file meanwhile cannot get the
 old file's time). Not the modification time, which is what `max_age` reads:
@@ -306,13 +314,21 @@ misleading symptom:
   `--restart`, which restarts nginx instead of reloading it (a restart drops
   every site's connections, so it is never done unasked). Any other reload is
   watched for its outcome: one that took starts a worker that was not there
-  before, one that failed logs an `[emerg]`. On a failure the previous unit
-  and site go back — the unit too, because the old site points at its API
-  port — so the files and the running config agree, and the next reload
-  (certbot's, say) is not the one that trips over them. Neither outcome within
-  30 s (a slow re-parse), or no workers to watch, is reported rather than
-  rolled back, since the reload may yet take. And `--restart` is also the way
-  out if nginx's sockets ever disagree with its files.
+  before, one that failed logs an `[emerg]` — to the error log nginx's own
+  config names (read from `nginx -T`), not an assumed path. On a failure the
+  previous unit and site go back — the unit too, because the old site points
+  at its API port — so the files and the running config agree, and the next
+  reload (certbot's, say) is not the one that trips over them. When neither
+  outcome can be seen (no workers to watch, a log that is not a file, or 30 s
+  of a slow re-parse), nothing is rolled back, since the reload may yet take,
+  but the previous files are kept in `/var/backups/stereogram-<time>/` with
+  the commands to put them back. A switch with nginx not running is not
+  refused: starting it drops nothing. And `--restart` is also the way out if
+  nginx's sockets ever disagree with its files.
+
+  `deploy/site.sh` holds the readers of an installed site file (its listen,
+  its public name and certificate, its API port), which `install.sh` and
+  `verify.sh` both source, so the two agree on what is installed.
 
 `deploy/verify.sh` is the counterpart: it asks the *running* install the
 questions the config is supposed to answer. Reading a config is not evidence —

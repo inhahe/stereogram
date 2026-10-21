@@ -1,7 +1,7 @@
 # Known issues & technical debt
 
 Current status: **13 engine tests, 5 pattern tests, 28 depth-source tests,
-55 server tests, 30 end-to-end checks, 31 post-install checks (32 for a public
+59 server tests, 30 end-to-end checks, 31 post-install checks (32 for a public
 install) — all passing.**
 Nothing below is a known failure; these are limitations and debts.
 
@@ -98,6 +98,19 @@ triggers it. Proper fix is a per-URL `asyncio.Lock`/`threading.Lock` keyed by
 `cache_path(url)`, dropped once the entry lands. Pre-dates the ASGI work and is
 unchanged by it.
 
+### A stalling upstream outlasts nginx's patience
+`NET_TIMEOUT` in `server.py`; `proxy_read_timeout` in `deploy/nginx.conf`.
+
+`NET_TIMEOUT` (20 s) bounds each socket operation of a fetch, not the fetch:
+connecting, the TLS handshake and each read may take up to 20 s apiece. nginx
+gives `/api/` 30 s in all. So an upstream that is slow rather than down outlasts
+nginx, and the client gets a 504 even though the server goes on to answer —
+for `/api/patterns`, with the stale gallery page it falls back to. Seen once on
+2026-10-20, when transparenttextures.com stalled: `refresh failed … The read
+operation timed out` in the log, a 504 from `verify.sh`, and the same request a
+minute later back to 0.16 s. Proper fix: an overall deadline per fetch, under
+nginx's 30 s, rather than a per-operation timeout.
+
 ### Public, a stranger can still make the proxy fetch terrain
 `/api/proxy`; `deploy/nginx.conf`.
 
@@ -120,8 +133,10 @@ for real too (2026-10-20, `PUBLIC_NAME=inhahe.com`, 28/28 then, 32/32 now),
 and a plain rerun of it kept the public mode and both ports, reloaded, and saw
 the new worker that shows the reload took. Some refusals have run as well, each
 before anything is touched: a `PUBLIC_NAME` that is not a host name, one with
-no certificate on the box, a `CERT_NAME` with a `/` in it, `PUBLIC_NAME`
-together with `--local`, and a switch to local without `--restart`. The
+no certificate on the box, a `CERT_NAME` with a `/` in it, a `PORT` or
+`API_PORT` that is not a port number, `PUBLIC_NAME` together with `--local`,
+and a switch to local without `--restart`. The error log the reload watch
+reads is the one `nginx -T` names (here `/var/log/nginx/error.log`). The
 renewal-reload warning's test was run against simulated setups (no installer
 and empty hook directories warns; a hook script or `installer = nginx` does
 not), since this box's certificates all reload. (The very first public
@@ -133,8 +148,9 @@ Its other *failure* paths still have not executed:
 
 - the rollback when `nginx -t` rejects the site (restore the old unit and
   `sites-available` file, or remove the pair, and reload nothing);
-- the rollback when a reload logs an `[emerg]`, the 30-second "cannot tell"
-  report, and `--restart`, including its rollback if nginx will not start;
+- the rollback when a reload logs an `[emerg]`, the "cannot tell" report that
+  keeps the previous files in `/var/backups/`, and `--restart`, including its
+  rollback if nginx will not start;
 - the two port-collision refusals;
 - the `www-data`-cannot-read-the-project check, which is the one most likely to
   be wrong, since it turns on `sudo -u` semantics and on which user nginx

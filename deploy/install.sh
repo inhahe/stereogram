@@ -87,27 +87,8 @@ fi
 
 # -------------------------------------------------------------------- mode --
 
-# (awk 'NR == 1' rather than head: head exits early, and under pipefail the
-# writer's SIGPIPE would fail the whole command.)
-site_listen() {  # <site file> -> "local <port>" or "all <port>": its first listen
-    sed -n 's/^[[:space:]]*listen[[:space:]]\{1,\}\([^;]*\);.*/\1/p' "$1" |
-        awk 'NR == 1 { a = $1
-                       if (a ~ /^(127\.0\.0\.1|\[::1\]):/) { sub(/^.*:/, "", a); print "local", a }
-                       else { sub(/^.*:/, "", a); print "all", a } }'
-}
-
-site_public() {  # <site file> -> "<server name> <cert name>" if it is a public install
-    grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$1" || return 0
-    local name cert
-    name="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$1" | awk 'NR == 1')"
-    cert="$(sed -n 's|^[[:space:]]*ssl_certificate[[:space:]]\{1,\}/etc/letsencrypt/live/\([^/]*\)/fullchain\.pem;.*|\1|p' "$1" | awk 'NR == 1')"
-    if [ -n "$name" ] && [ -n "$cert" ]; then printf '%s %s\n' "$name" "$cert"; fi
-}
-
-site_api_port() {  # <site file> -> the port its /api/ is proxied to
-    sed -n 's|^[[:space:]]*proxy_pass[[:space:]]\{1,\}http://127\.0\.0\.1:\([0-9]\{1,\}\);.*|\1|p' "$1" |
-        awk 'NR == 1'
-}
+# shellcheck source=deploy/site.sh
+. "$HERE/site.sh"  # site_listen, site_public, site_api_port
 
 OLD_LISTEN="" OLD_PUBLIC="" old_class="" old_port="" old_api=""
 if [ -f "$SITE_FILE" ]; then
@@ -118,6 +99,14 @@ if [ -f "$SITE_FILE" ]; then
 fi
 PORT="${PORT:-${old_port:-8080}}"
 API_PORT="${API_PORT:-${old_api:-8000}}"
+for v in PORT API_PORT; do
+    # They go into both templates and into `ss` filters, so check them here
+    # rather than meet them as nginx's or ss's complaint.
+    case "${!v}" in
+        ''|*[!0-9]*) die "$v is not a port number: '${!v}'";;
+    esac
+    [ "${!v}" -ge 1 ] && [ "${!v}" -le 65535 ] || die "$v is not a port number: ${!v}"
+done
 
 [ -z "$LOCAL" ] || [ -z "$PUBLIC_NAME" ] || die "--local and PUBLIC_NAME=$PUBLIC_NAME contradict each other"
 if [ -z "$LOCAL" ] && [ -z "$PUBLIC_NAME" ] && [ -n "$OLD_PUBLIC" ]; then
@@ -174,9 +163,10 @@ else
 fi
 
 # Decided before anything is written or stopped: a switch that would need a
-# restart either has --restart, or changes nothing at all.
+# restart either has --restart, or changes nothing at all.  (With nginx not
+# running there is nothing to drop: it is simply started.)
 if [ -z "$RESTART" ] && [ -n "$old_class" ] && [ "$old_class" != "$NEW_CLASS" ] &&
-   [ "$old_port" = "$PORT" ]; then
+   [ "$old_port" = "$PORT" ] && systemctl is-active --quiet nginx 2>/dev/null; then
     die "the installed site listens on port $PORT on $old_class addresses,
 and this would make it $NEW_CLASS.  nginx cannot move a port between loopback and
 every interface on a reload, only on a restart, which drops every site's
@@ -358,7 +348,35 @@ nginx_workers() {  # -> the PIDs of nginx's worker processes, sorted
     pgrep -P "$master" 2>/dev/null | LC_ALL=C sort || true
 }
 
-ERROR_LOG=/var/log/nginx/error.log
+nginx_error_log() {  # -> the file nginx's main error_log writes to, or empty if not a file
+    # The main-level `error_log` (outside every block) in the config nginx
+    # actually loads; nginx's compiled-in default when there is none.
+    local log
+    log="$(nginx -T 2>/dev/null | sed 's/#.*//' | awk '
+        depth == 0 && $1 == "error_log" { sub(/;.*/, "", $2); print $2; exit }
+        { opens = gsub(/\{/, "{"); closes = gsub(/\}/, "}"); depth += opens - closes }')"
+    log="${log:-/var/log/nginx/error.log}"
+    case "$log" in /*) printf '%s\n' "$log";; esac  # not stderr, syslog:, memory:
+}
+
+keep_backups() {  # move the backups somewhere lasting, and say how to put them back
+    local dir
+    dir="/var/backups/stereogram-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$dir"
+    say "  The previous files are kept in $dir; to put them back:"
+    if [ -n "$UNIT_BACKUP" ]; then
+        mv "$UNIT_BACKUP" "$dir/$UNIT.service"
+        UNIT_BACKUP=""
+        say "    sudo cp '$dir/$UNIT.service' $UNIT_FILE && sudo systemctl daemon-reload && sudo systemctl restart $UNIT"
+    fi
+    if [ -n "$BACKUP" ]; then
+        mv "$BACKUP" "$dir/$SITE"
+        BACKUP=""
+        say "    sudo cp '$dir/$SITE' $SITE_FILE && sudo systemctl reload nginx"
+    fi
+}
+
+ERROR_LOG="$(nginx_error_log)"
 
 if ! systemctl is-active --quiet nginx; then
     # Nothing running, so nothing to drop.
@@ -377,38 +395,41 @@ else
     # `systemctl reload` succeeds even when nginx rejects the new config (it
     # could not bind a socket, say) and goes on running the old one.  So watch
     # for the outcome: a reload that took starts a worker that was not there
-    # before; one that failed writes an [emerg] to the error log.  Neither
-    # within 30 s (a slow re-parse, a resolver that is not answering) is
-    # reported, not rolled back -- the reload may yet take.
+    # before; one that failed writes an [emerg] to the error log (wherever
+    # nginx's config puts it).  When neither can be seen -- no workers to
+    # watch, or neither outcome within 30 s (a slow re-parse, a resolver that
+    # is not answering) -- nothing is rolled back, since the reload may yet
+    # take, but the previous files are kept, with how to put them back.
     before="$(nginx_workers)"
-    log_from=$(( $(stat -c %s "$ERROR_LOG" 2>/dev/null || echo 0) + 1 ))
+    log_from=$(( $(stat -c %s "${ERROR_LOG:-/dev/null}" 2>/dev/null || echo 0) + 1 ))
     systemctl reload nginx || roll_back "systemctl reload nginx failed (journalctl -u nginx)"
-    if ! command -v pgrep >/dev/null || [ -z "$before" ]; then
-        say "(I cannot see nginx's workers, so I cannot check that the reload took)"
-    else
-        outcome=""
+    outcome=""
+    if command -v pgrep >/dev/null && [ -n "$before" ]; then
         for _ in $(seq 300); do
             if [ -n "$(LC_ALL=C comm -13 <(printf '%s\n' "$before") <(nginx_workers) | grep .)" ]; then
                 outcome=took
                 break
             fi
-            if grep -q '\[emerg\]' < <(tail -c "+$log_from" "$ERROR_LOG" 2>/dev/null); then
+            if [ -n "$ERROR_LOG" ] &&
+               grep -q '\[emerg\]' < <(tail -c "+$log_from" "$ERROR_LOG" 2>/dev/null); then
                 outcome=failed
                 break
             fi
             sleep 0.1
         done
-        case "$outcome" in
-            took) ;;
-            failed) roll_back "nginx did not take the new site: its reload failed, so it is still
+    fi
+    case "$outcome" in
+        took) ;;
+        failed) roll_back "nginx did not take the new site: its reload failed, so it is still
 running the previous config -- and the previous files are back to match.  Its
 reason, from $ERROR_LOG:
 $(tail -c "+$log_from" "$ERROR_LOG" | grep '\[emerg\]' | tail -n 3)
 If nginx's sockets disagree with its files, run me again with --restart." ;;
-            *) say "WARNING: in 30 s nginx neither started new workers nor logged an error;"
-               say "the reload may still be under way.  Check $ERROR_LOG." ;;
-        esac
-    fi
+        *)  say "WARNING: I could not tell whether nginx took the new site: no new worker"
+            say "appeared and no error was logged${ERROR_LOG:+ to $ERROR_LOG} (or I cannot see its workers)."
+            say "If it did not, the next reload of nginx will fail the same way."
+            keep_backups ;;
+    esac
 fi
 rm -f "$BACKUP" "$UNIT_BACKUP"
 

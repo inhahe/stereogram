@@ -39,6 +39,7 @@ import json
 import mimetypes
 import os
 import posixpath
+import threading
 import urllib.error
 import urllib.parse
 
@@ -49,6 +50,7 @@ from server import (
     ROOT,
     build_model_index,
     build_pattern_index,
+    ensure_index,
     fetch,
     memoized,
     path_allowed,
@@ -144,8 +146,6 @@ async def handle_proxy(query: str, send) -> None:
     url = (qs.get("url") or [""])[0]
     if not url:
         return await send_error(send, 400, "missing url")
-    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        return await send_error(send, 400, "bad scheme")
     if not url_allowed(url):
         return await send_error(send, 403, "url not allowed")
     try:
@@ -194,6 +194,8 @@ async def app(scope, receive, send):
             message = await receive()
             if message["type"] == "lifespan.startup":
                 os.makedirs(CACHE_DIR, exist_ok=True)
+                # In the background: on a big cache over 9p the scan takes a while.
+                threading.Thread(target=ensure_index, daemon=True).start()
                 await send({"type": "lifespan.startup.complete"})
             elif message["type"] == "lifespan.shutdown":
                 return await send({"type": "lifespan.shutdown.complete"})

@@ -21,16 +21,16 @@
 
 set -uo pipefail
 
-# Whatever is not given is read from the installed site, as install.sh does.
+# Whatever is not given is read from the installed site, as install.sh does,
+# with the same readers.
+# shellcheck source=deploy/site.sh
+. "$(cd -- "$(dirname -- "$0")" && pwd)/site.sh"
 SITE_FILE=/etc/nginx/sites-available/stereogram
 if [ -r "$SITE_FILE" ]; then
-    : "${PORT:=$(sed -n 's/^[[:space:]]*listen[[:space:]]\{1,\}\([^;]*\);.*/\1/p' "$SITE_FILE" |
-                 awk 'NR == 1 { a = $1; sub(/^.*:/, "", a); print a }')}"
-    : "${API_PORT:=$(sed -n 's|^[[:space:]]*proxy_pass[[:space:]]\{1,\}http://127\.0\.0\.1:\([0-9]\{1,\}\);.*|\1|p' "$SITE_FILE" |
-                     awk 'NR == 1')}"
-    if [ -z "${PUBLIC_NAME:-}" ] && grep -q '^[[:space:]]*listen[[:space:]].*[[:space:]]ssl' "$SITE_FILE"; then
-        PUBLIC_NAME="$(sed -n 's/^[[:space:]]*server_name[[:space:]]\{1,\}\([^ ;]*\).*/\1/p' "$SITE_FILE" | awk 'NR == 1')"
-    fi
+    read -r _ installed_port <<<"$(site_listen "$SITE_FILE")"
+    : "${PORT:=$installed_port}"
+    : "${API_PORT:=$(site_api_port "$SITE_FILE")}"
+    [ -n "${PUBLIC_NAME:-}" ] || read -r PUBLIC_NAME _ <<<"$(site_public "$SITE_FILE")"
 fi
 PORT="${PORT:-8080}"
 API_PORT="${API_PORT:-8000}"
@@ -99,7 +99,7 @@ want 200 "/api/patterns"           "$B/api/patterns"
 want 403 "proxy, blocked host"     "$B/api/proxy?url=http://evil.com/x.png"
 want 403 "proxy, lookalike suffix" "$B/api/proxy?url=http://s3.amazonaws.com.evil.com/x"
 want 403 "proxy, loopback"         "$B/api/proxy?url=http://127.0.0.1:$API_PORT/x"
-want 400 "proxy, file scheme"      "$B/api/proxy?url=file:///etc/passwd"
+want 403 "proxy, file scheme"      "$B/api/proxy?url=file:///etc/passwd"
 # An allowed host is not enough: only the app's own prefixes, and no query
 # string, which would make one file into endless cache entries.
 want 403 "proxy, another bucket"   "$B/api/proxy?url=https://s3.amazonaws.com/another-bucket/x.html"

@@ -415,6 +415,54 @@ class CacheCap(unittest.TestCase):
         self.assertEqual(self.present(), {"e", "f", "g"})
         self.assertFalse(os.path.exists(server.cache_path("http://x/a") + ".type"))
 
+    def test_the_scan_sweeps_up_what_no_entry_accounts_for(self):
+        # Never counted, so never evicted: an orphaned `.type`, and the
+        # `.tmp<pid>` a crash mid-write leaves.  A fresh `.tmp` may be a write
+        # under way in another process, and stays.
+        orphan = os.path.join(server.CACHE_DIR, "0" * 40 + ".type")
+        old_tmp = os.path.join(server.CACHE_DIR, "1" * 40 + ".tmp123")
+        new_tmp = os.path.join(server.CACHE_DIR, "2" * 40 + ".tmp456")
+        for p in (orphan, old_tmp, new_tmp):
+            with open(p, "wb") as fh:
+                fh.write(b"z")
+        os.utime(old_tmp, (1000, 1000))
+        self.put("a")  # the first write builds the index, scanning the directory
+        self.assertFalse(os.path.exists(orphan))
+        self.assertFalse(os.path.exists(old_tmp))
+        self.assertTrue(os.path.exists(new_tmp))
+
+    def test_a_bookkeeping_failure_does_not_fail_the_fetch(self):
+        # The body is already fetched and written by then; the client gets it.
+        def broken(path, size):
+            raise OSError(5, "I/O error")
+        old = server._cached
+        self.addCleanup(setattr, server, "_cached", old)
+        server._cached = broken
+        self.assertEqual(server.fetch("http://x/z")[0], b"x" * 300)
+
+    def test_an_entry_fetched_anew_during_its_eviction_is_kept(self):
+        # Taken as a victim, then fetched again before its files went: it is
+        # live again and must not be deleted under the new request.
+        for n in "abc":
+            self.put(n)
+        a = server.cache_path("http://x/a")
+        real_take = server._take_victims
+
+        def take_then_refetch(spare):
+            # Called with _cache_lock held; this is what a concurrent _cached()
+            # for a does once the lock is free, before a's files are deleted.
+            victims = real_take(spare)
+            if any(v == a for v, _ in victims):
+                server._index[a] = [time.time(), server._footprint(300)]
+                server._index_bytes += server._footprint(300)
+            return victims
+
+        server._take_victims = take_then_refetch
+        self.addCleanup(setattr, server, "_take_victims", real_take)
+        self.put("d")
+        self.assertIn("a", self.present())
+        self.assertTrue(os.path.exists(a + ".type"))
+
 
 class BodySizeCap(unittest.TestCase):
     """`resp.read()` with no limit pulls an arbitrarily large body into memory."""
@@ -576,10 +624,34 @@ class ProxyEndpoint(unittest.TestCase):
         self.assertEqual(code, 403)
 
     def test_non_http_schemes_are_refused(self):
-        # file:// would turn the proxy into an arbitrary file read.
+        # file:// would turn the proxy into an arbitrary file read.  The URL
+        # rule refuses them like anything else not under an allowed prefix.
         for url in ("file:///etc/passwd", "ftp://ftp.example.com/x", "gopher://x/"):
             code, _ = self.proxy(url)
-            self.assertEqual(code, 400, url)
+            self.assertEqual(code, 403, url)
+
+    def test_a_request_after_a_proxied_one_does_not_inherit_its_headers(self):
+        # One handler serves a whole keep-alive connection: a HEAD for a static
+        # file after a proxied GET must be no-cache like any other.
+        import http.client
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        for name, value in (("CACHE_DIR", tmp), ("_index", None),
+                            ("fetch_remote", lambda url, allow=None: (b"png", "image/png"))):
+            old = getattr(server, name)
+            self.addCleanup(setattr, server, name, old)
+            setattr(server, name, value)
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/proxy?url=" + urllib.parse.quote(PATTERN, safe=""))
+        r = conn.getresponse()
+        r.read()
+        self.assertIn("max-age=86400", r.getheader("Cache-Control"))
+        conn.request("HEAD", "/js/main.js")
+        r = conn.getresponse()
+        r.read()
+        self.assertEqual(r.getheader("Cache-Control"), "no-cache")
+        self.assertIsNone(r.getheader("Content-Security-Policy"))
 
     def test_credentials_in_the_url_cannot_smuggle_a_host(self):
         # http://allowed@evil.com/ has hostname evil.com, not the allowed part.

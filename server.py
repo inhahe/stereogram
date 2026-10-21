@@ -175,17 +175,20 @@ def _write_cache(path: str, body: bytes, ctype: str) -> None:
 
 
 # Which entries were used least recently is kept in memory, in `_index`: built
-# from one scan of CACHE_DIR the first time something is written, then kept up
-# to date by every write, hit and eviction, so evicting never rescans the
-# directory -- on drvfs, where the deployed cache lives, each stat is a round
-# trip.  Each body file's access time is set on every hit as well (`_touch`),
-# so recency survives a restart; that is the only use of access times, since
-# the modification time is the age of the content, which `fetch()`'s max_age
-# reads, and file systems often do not keep access times themselves.  A second
-# process writing to the same directory is not seen until this one restarts.
+# from one scan of CACHE_DIR (`ensure_index`, started by both front ends when
+# they start, else by the first write), then kept up to date by every write,
+# hit and eviction, so evicting never rescans the directory -- on drvfs, where
+# the deployed cache lives, each stat is a round trip, and the scan runs
+# without the lock for the same reason.  Each body file's access time is set
+# on every hit as well (`_touch`), so recency survives a restart; that is the
+# only use of access times, since the modification time is the age of the
+# content, which `fetch()`'s max_age reads, and file systems often do not keep
+# access times themselves.  A second process writing to the same directory is
+# not seen until this one restarts.
 _cache_lock = threading.Lock()
 _index: dict[str, list] | None = None  # body path -> [last use, footprint]; None: not built
 _index_bytes = 0                       # the footprints in _index, summed
+_LEFTOVER_AGE = 3600                   # seconds: a `.tmp<pid>` older than this is a crash's
 
 
 def _footprint(size: int) -> int:
@@ -205,23 +208,41 @@ def _touch(fh) -> None:
         pass  # a file system that refuses: recency is a hint
 
 
-def _build_index() -> None:
-    """Fill `_index` from CACHE_DIR.  Caller holds `_cache_lock`."""
-    global _index, _index_bytes
-    _index, _index_bytes = {}, 0
+def _scan() -> tuple[dict, int]:
+    """The index CACHE_DIR's entries make, and their footprints summed.  Sweeps
+    up what no entry accounts for as it goes -- a `.type` whose body is gone, a
+    `.tmp<pid>` a crash left -- since nothing else would ever delete them."""
+    index, total = {}, 0
     try:
-        scan = list(os.scandir(CACHE_DIR))
+        names = {e.name: e for e in os.scandir(CACHE_DIR)}
     except FileNotFoundError:
-        return
-    for entry in scan:
-        if "." in entry.name:
-            continue  # a `.type`, or a `.tmp<pid>` still being written
+        return index, total
+    now = time.time()
+    for name, entry in names.items():
         try:
-            st = entry.stat()
-        except FileNotFoundError:
-            continue
-        _index[entry.path] = [st.st_atime, _footprint(st.st_size)]
-        _index_bytes += _footprint(st.st_size)
+            if "." not in name:
+                st = entry.stat()
+                index[entry.path] = [st.st_atime, _footprint(st.st_size)]
+                total += _footprint(st.st_size)
+            elif name.endswith(".type") and name[:-5] not in names:
+                os.remove(entry.path)
+            elif ".tmp" in name and now - entry.stat().st_mtime > _LEFTOVER_AGE:
+                os.remove(entry.path)
+        except OSError:
+            continue  # gone meanwhile, or unreadable: the next scan sees it again
+    return index, total
+
+
+def ensure_index() -> None:
+    """Build `_index` if it is not built yet.  Scans without the lock, so the
+    scan holds up no request; a write meanwhile is in the scan or added after."""
+    global _index, _index_bytes
+    if _index is not None:
+        return
+    index, total = _scan()
+    with _cache_lock:
+        if _index is None:
+            _index, _index_bytes = index, total
 
 
 def _cached(path: str, size: int) -> None:
@@ -231,20 +252,19 @@ def _cached(path: str, size: int) -> None:
     and the caller is about to return its body.
 
     Victims leave the index under the lock and are deleted after it, so other
-    requests are not held up by the deleting.  One that cannot be deleted (on
-    Windows, a file open elsewhere) goes back in the index, and the next one
-    in line is taken instead."""
+    requests are not held up by the deleting.  Each is checked again just
+    before its files go, in case a request fetched it anew meanwhile, and its
+    `.type` goes first, so a deletion cut short leaves an entry that is never
+    served half-way.  One that cannot be deleted (on Windows, a file open
+    elsewhere) goes back in the index, and the next one in line is taken."""
     global _index_bytes
+    ensure_index()
     with _cache_lock:
-        if _index is None:
-            _build_index()  # finds `path` already there
-        else:
-            old = _index.pop(path, None)
-            if old:
-                _index_bytes -= old[1]
-            _index[path] = [0.0, _footprint(size)]
-            _index_bytes += _footprint(size)
-        _index[path][0] = time.time()
+        old = _index.pop(path, None)
+        if old:
+            _index_bytes -= old[1]
+        _index[path] = [time.time(), _footprint(size)]
+        _index_bytes += _footprint(size)
     stuck = {path}
     while True:
         with _cache_lock:
@@ -253,17 +273,17 @@ def _cached(path: str, size: int) -> None:
             return
         failed = []
         for victim, entry in victims:
+            with _cache_lock:
+                if victim in _index:
+                    continue  # fetched anew since it was taken: it is live again
             try:
-                os.remove(victim)
-            except FileNotFoundError:
-                pass
+                for f in (victim + ".type", victim):
+                    try:
+                        os.remove(f)
+                    except FileNotFoundError:
+                        pass
             except OSError:
                 failed.append((victim, entry))
-                continue
-            try:
-                os.remove(victim + ".type")
-            except OSError:
-                pass
         if not failed:
             return
         with _cache_lock:
@@ -352,18 +372,16 @@ def fetch(url: str, max_age: float | None = None, allow=url_allowed) -> tuple[by
     the read; then it is fetched as if it had never been there.
     """
     path = cache_path(url)
-    have = False  # a usable cached copy
     try:
         st = os.stat(path)
     except FileNotFoundError:
         st = None
-    if st is not None:
-        have = os.path.exists(path + ".type")
-        if have and (max_age is None or time.time() - st.st_mtime < max_age):
-            try:
-                return _read_cache(path)
-            except FileNotFoundError:
-                have = False
+    have = st is not None  # a cached copy, as far as can be told without reading it
+    if have and (max_age is None or time.time() - st.st_mtime < max_age):
+        try:
+            return _read_cache(path)
+        except FileNotFoundError:  # evicted meanwhile, or never finished: no `.type`
+            have = False
 
     try:
         body, ctype = fetch_remote(url, allow)
@@ -378,7 +396,10 @@ def fetch(url: str, max_age: float | None = None, allow=url_allowed) -> tuple[by
         raise
 
     _write_cache(path, body, ctype)
-    _cached(path, len(body))
+    try:
+        _cached(path, len(body))
+    except Exception as exc:  # bookkeeping: the body is in hand, so never fail the request for it
+        sys.stderr.write("cache bookkeeping failed after %s (%r)\n" % (url, exc))
     return body, ctype
 
 
@@ -444,8 +465,9 @@ TT_FEATURED = [
 
 def _on_tt_site(url: str) -> bool:
     """Where a redirect from the gallery page may go: the gallery page is not a
-    proxied URL, so not on the allow-list, but it may stay on the site."""
-    return url.startswith(TT_INDEX)
+    proxied URL, so not on the allow-list, but it may stay on the site -- with
+    or without the www."""
+    return url.startswith((TT_INDEX, "https://transparenttextures.com/"))
 
 
 def build_pattern_index() -> tuple[bytes, str]:
@@ -512,6 +534,13 @@ class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=ROOT, **kw)
 
+    def parse_request(self):
+        # Every request starts here, whatever its method -- and one handler
+        # serves every request on a keep-alive connection, so a HEAD after a
+        # proxied GET must not inherit its headers.
+        self._proxied = False
+        return super().parse_request()
+
     def log_message(self, fmt, *args):  # quieter
         if "/api/" in (self.path or ""):
             sys.stderr.write("  %s\n" % (fmt % args))
@@ -542,8 +571,6 @@ class Handler(SimpleHTTPRequestHandler):
         self._send_bytes(code, json.dumps({"error": msg}).encode("utf-8"), "application/json")
 
     def do_GET(self):
-        # Per request: one handler serves every request on a keep-alive connection.
-        self._proxied = False
         parsed = urllib.parse.urlsplit(self.path)
         route = parsed.path
 
@@ -552,8 +579,6 @@ class Handler(SimpleHTTPRequestHandler):
             url = (qs.get("url") or [""])[0]
             if not url:
                 return self._error(400, "missing url")
-            if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-                return self._error(400, "bad scheme")
             if not url_allowed(url):
                 return self._error(403, "url not allowed")
             try:
@@ -590,6 +615,7 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(CACHE_DIR, exist_ok=True)
+    threading.Thread(target=ensure_index, daemon=True).start()
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     url = "http://%s:%d/" % (args.host, args.port)
     print("animated stereogram -> %s" % url)
